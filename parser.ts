@@ -159,7 +159,7 @@ export class Parser {
     if (token.kind == "number") return "el número " + token.lexeme;
     return "'" + token.lexeme + "'";
   }
-  // Datos del token para el catálogo de mensajes (driver/diagnostics.ets).
+  // Datos del token para el catálogo de mensajes (driver/diagnostics.ts).
   foundArg(): string { const token: ParserToken = this.peek(0); return tokenArg("encontrado", token.kind, token.lexeme); }
   expectedArg(kind: string): string { return tokenArg("esperado", ["identifier","string","number"].includes(kind) ? kind + "?" : "lexeme", kind); }
   describeKind(kind: string): string {
