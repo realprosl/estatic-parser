@@ -93,6 +93,15 @@ for (const source of ['for(let i=0;i<3;1++){}', '++(1+2);', 'f()--;']) test(`boo
   assert.match(result.diagnostics[0].message, /debe ser una variable, campo o índice/);
 });
 
+test('bootstrap parser: un cierre que falta señala el delimitador abierto que sigue sin cerrar', () => {
+  const source = 'function f(): void {\n  if (true) {\n    print(1);\n}\n';
+  const result = native(source);
+  assert.ok(result.diagnostics.length >= 1);
+  assert.match(result.diagnostics[0].message, /Se esperaba '\}' y se encontró el final del fichero/);
+  assert.match(result.diagnostics[0].message, /nota: la '\{' abierta en 1:20 no se ha cerrado/);
+  const paren = native('print(1, (2 + 3);');
+  assert.match(paren.diagnostics[0].message, /nota: la '\(' abierta en 1:6 no se ha cerrado/);
+});
 const fixtures: [string, string][] = [
   ["update prefix and postfix", 'let i=0; i++; ++i; i--; --i; const a=i++ + ++i; const b=-i++;'],
   ["update loop and destinations", 'for(let i=0;i<3;i++){xs[index()]++;++object.field;}'],
