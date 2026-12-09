@@ -216,8 +216,24 @@ export class Parser {
   }
   expect(kind: string): rc<ParserToken> {
     if (this.check(kind)) return this.take();
-    this.report("E1001: Se esperaba " + this.describeKind(kind) + " y se encontró " + this.found() + this.expectedArg(kind) + this.foundArg());
+    const open: string = this.openedHint(kind);
+    this.report("E1001: Se esperaba " + this.describeKind(kind) + " y se encontró " + this.found() + this.expectedArg(kind) + this.foundArg() + open);
     return this.peek(0);
+  }
+  // Al faltar un cierre (`}`, `)`, `]`), señala el delimitador abierto que sigue sin cerrar: suele ser el origen real del error.
+  openedHint(kind: string): string {
+    if (kind != "}" && kind != ")" && kind != "]") return "";
+    let stack: rc<ParserToken>[] = [];
+    for (let at: number = 0; at < this.current && at < this.tokens.length; at = at + 1) {
+      const token: rc<ParserToken> = this.tokens[at];
+      if (token.kind == "{" || token.kind == "(" || token.kind == "[") stack.push(token);
+      else if ((token.kind == "}" || token.kind == ")" || token.kind == "]") && stack.length > 0) stack.pop();
+    }
+    if (stack.length == 0) return "";
+    const open: rc<ParserToken> = stack[stack.length - 1];
+    if ((open.kind == "{" ? "}" : open.kind == "(" ? ")" : "]") != kind) return "";
+    const position: string = numberToString(open.line) + ":" + numberToString(open.column);
+    return "\nnota: la '" + open.kind + "' abierta en " + position + " no se ha cerrado" + catalogArg("delimitador",open.kind) + catalogArg("posicion",position) + catalogVariant("abierto");
   }
   // Descripción legible del token actual: "'{'", "el final del fichero", ...
   found(): string {
