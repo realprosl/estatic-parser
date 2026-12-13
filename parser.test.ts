@@ -498,11 +498,22 @@ for (const source of [
 test("bootstrap parser reports a missing return type with one clear diagnostic", () => {
   // Texto en español del mensaje, sin el código ni los datos para el catálogo.
   const messages = (source: string) => native(source).diagnostics.map(d => d.message.replace(/^E\d+: /, "").split("\n\t")[0]);
-  assert.deepEqual(native("function suma(a:number){}").diagnostics.map(d => d.message.split("\n\t").slice(1)), [["nombre=suma"]]);
+  assert.deepEqual(native("function suma(a:number){return a;}").diagnostics.map(d => d.message.split("\n\t").slice(1)), [["nombre=suma"]]);
   assert.deepEqual(messages("function suma(a:number,b:number){return a+b;}"), ["La función 'suma' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"]);
-  assert.deepEqual(messages("class A{ hola(){} }"), ["El método 'hola' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"]);
+  assert.deepEqual(messages("class A{ hola(){ return 1; } }"), ["El método 'hola' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"]);
   assert.deepEqual(messages("interface I{ hola(): void; adios(); }"), ["El método 'adios' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"]);
   assert.deepEqual(messages("class A{ constructor(){} } function f():void{}"), []);
+});
+test("bootstrap parser infers void when a function returns no value (#494)", () => {
+  const types = (source: string) => {
+    const result = native(source); assert.deepEqual(result.diagnostics, [], source);
+    return result.nodes.filter(n => n.kind === "FunctionDeclaration" || n.kind === "ClassMethod").map(n => n.attributes.find(a => a.name === "returnType")?.value);
+  };
+  assert.deepEqual(types("function a(){} function b(x:number){ if (x > 0) return; }"), ["void", "void"]);
+  assert.deepEqual(types("async function c(){} class K{ m(){} async n(){ return } }"), ["Promise<void>", "void", "Promise<void>"]);
+  // Los return de una flecha o de una función interior no cuentan para la de fuera.
+  assert.deepEqual(types("function o(){ const f = (x:number) => { return x; }; function i():number{ return 1 } }"), ["void", "number"]);
+  for (const source of ["function* g(){}", "function s();", "function r(){ if (true) return 1; }"]) assert.ok(native(source).diagnostics.length > 0, source);
 });
 test("bootstrap parser: the right side of an assignment is a full expression", () => {
   for (const source of ["let x:number=0; x = c ? 1 : 2;", "let f=g; f = (): void => {};", "a = b = c ? d : e;"]) {
