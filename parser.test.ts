@@ -1375,3 +1375,12 @@ test("palabras clave como nombre de campo y uniones con | al principio de línea
   const keys = result.nodes.filter(node => node.kind === "ObjectProperty").map(node => node.attributes.find(item => item.name === "key")?.value);
   assert.deepEqual(keys, ["type", "default"]);
 });
+test("sintaxis de TypeScript (estatic_ts#532)", () => {
+  const clean = (source: string) => { const result = nativeTokens(lex(source)); assert.deepEqual(result.diagnostics, [], source); return result.nodes; };
+  assert.ok(clean("xs.map(x => x + 1); f((a, b) => a, async () => 1,);").some(node => node.kind === "ArrowFunctionExpression"));
+  assert.ok(clean("a!.b; c![0]; void f();").some(node => node.kind === "UnaryExpression" && node.attributes.some(item => item.value === "value!")));
+  clean("function f(type: string, of?: number,): void {}\nconst { type, default: d } = o;\nlet union = 1; union = 2;");
+  clean("interface L<T> { readonly a: T; onProgress?(m: string): void }\ntype P<T>= { item: T };\nconst x = a\n  ? b\n  : c\n  || d;");
+  assert.match(nativeTokens(lex("z! = 3;")).diagnostics[0].message, /No se asigna a un valor con '!'/);
+  assert.match(nativeTokens(lex("const m = import(ruta);")).diagnostics[0].message, /import\(\) necesita la ruta escrita/);
+});
