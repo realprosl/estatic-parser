@@ -1369,3 +1369,9 @@ test("bootstrap parser keeps a member comparison and a generic method call", () 
   ].join("\n");
   parity(generic);
 });
+test("palabras clave como nombre de campo y uniones con | al principio de línea (estatic_ts#497)", () => {
+  const result = nativeTokens(lex('type E =\n  | { type: "add"; default?: number }\n  | { type: "reset" };\ninterface I { type: string; delete(k: string): void }\nclass Q { type: string = "q"; delete(k: string): void {} }\nconst e: E = { type: "add", default: 1 };\ntype S = "a"\n  | "b"\nconst s: S = "a";'));
+  assert.deepEqual(result.diagnostics, []);
+  const keys = result.nodes.filter(node => node.kind === "ObjectProperty").map(node => node.attributes.find(item => item.name === "key")?.value);
+  assert.deepEqual(keys, ["type", "default"]);
+});
