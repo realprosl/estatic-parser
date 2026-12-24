@@ -1176,7 +1176,7 @@ export class Parser {
         if (this.check("async") && this.peek(1).kind == "identifier") { this.take(); isAsync = true; }
         // #200: un operador se declara como método con el nombre entre comillas ("+"(o: T): T).
         const quoted: boolean = this.check("string");
-        const member: rc<ParserToken> = quoted ? this.take() : this.expect("identifier");
+        const member: rc<ParserToken> = quoted ? this.take() : this.fieldName();
         if (quoted && !operatorMethodNames().includes(member.lexeme)) this.reportAt(member, "'" + member.lexeme + "' no es un operador que se pueda definir; se admiten: " + operatorMethodNames().join(" "));
         if (quoted && !(this.check("(") || this.check("<"))) this.reportAt(member, "Un operador se define como método: \"" + member.lexeme + "\"(...): T { ... }");
         if (quoted && isStatic) this.reportAt(member, "Un operador no puede ser static: se busca en la clase del operando izquierdo");
@@ -1255,7 +1255,7 @@ export class Parser {
     this.skipNewlines();
     while (!this.check("}") && !this.check("eof")) {
       const before: number = this.current;
-      const member: rc<ParserToken> = this.check("string") ? this.take() : this.expect("identifier");
+      const member: rc<ParserToken> = this.check("string") ? this.take() : this.fieldName();
       const optional: boolean = this.accept("?"); this.expect(":"); const memberType: string = this.typeName();
       if (names.includes(member.lexeme)) this.reportAt(member, "Campo duplicado '" + member.lexeme + "' en el tipo objeto");
       names.push(member.lexeme); types.push(memberType); optionals.push(optional); tokens.push(member);
@@ -1318,7 +1318,7 @@ export class Parser {
       members = members + 1;
       const before: number = this.current; const memberDecorators: number[] = this.decorators();
       if (this.check("}") || this.check("eof")) { this.report("El decorador necesita un miembro de interface"); break; }
-      const member: rc<ParserToken> = this.expect("identifier");
+      const member: rc<ParserToken> = this.fieldName();
       const item: number = this.add(NodeKind.InterfaceField, member, member); this.attr(item, AttributeKind.Name, member.lexeme);
       this.prependDecorators(item, memberDecorators);
       if (this.check("(") || this.check("<")) {
@@ -1423,10 +1423,22 @@ export class Parser {
     for (let at: number = 0; at < token.lexeme.length; at = at + 1) { const code: number = token.lexeme.charCodeAt(at); if (!((code >= 97 && code <= 122) || (code >= 65 && code <= 90))) return false; }
     return true;
   }
+  // Nombre de un campo: como en TypeScript, vale cualquier palabra clave si le sigue ':', '?' o
+  // los parámetros ({ type: "add" }, estatic_ts#532).
+  fieldName(): rc<ParserToken> {
+    if (this.keywordWord(this.peek(0)) && [":","?","(","<"].includes(this.peek(1).kind)) return this.take();
+    return this.expect("identifier");
+  }
+  // Un '|' de una unión, también al principio de la línea siguiente.
+  unionBar(): boolean {
+    let at: number = 0; while (this.peek(at).kind == "newline") at = at + 1;
+    if (this.peek(at).kind != "|") return false;
+    this.skipNewlines(); this.take(); this.skipNewlines(); return true;
+  }
   typeName(): string {
     if (!this.enter()) return "<error>";
     const outerConst: boolean = this.constMemory; this.constMemory = false; const outerOperand: boolean = this.typeOperand; this.typeOperand = false;
-    let result: string = this.typeInner(); this.constMemory = outerConst; this.typeOperand = outerOperand;
+    this.unionBar(); let result: string = this.typeInner(); this.constMemory = outerConst; this.typeOperand = outerOperand;
     // #231: `x is T` como tipo de retorno (type predicate) → $pred<$param$x$,T>.
     if (this.check("identifier") && this.peek(0).lexeme == "is" && simpleTypeName(result)) { this.take(); result = "$pred<$param$" + result + "$," + this.typeName() + ">"; this.leave(); return result; }
     // #227: C extends P ? X : Y. Con C un parámetro del alias, se distribuye sobre uniones.
@@ -1585,7 +1597,7 @@ export class Parser {
       if (pointer && this.check("?") && this.memoryModifierEnd(this.peek(1).kind)) { this.take(); result = "Optional<" + result + ">"; }
     }
     if (this.typeOperand) return result;
-    while (this.accept("|")) result = result + " | " + this.typeName();
+    while (this.unionBar()) result = result + " | " + this.typeName();
     while (this.accept("&")) result = result + " & " + this.typeName();
     return result;
   }
@@ -1955,7 +1967,7 @@ export class Parser {
         }
         // { "X-Clave": v }: una clave entre comillas (sin forma abreviada).
         const quoted: boolean = this.check("string");
-        const key: rc<ParserToken> = quoted ? this.take() : this.expect("identifier"); let value: number = -1;
+        const key: rc<ParserToken> = quoted ? this.take() : this.fieldName(); let value: number = -1;
         this.skipNewlines();
         if (quoted) { this.expect(":"); this.skipNewlines(); value = this.expression(); }
         else if (this.accept(":")) { this.skipNewlines(); value = this.expression(); }
