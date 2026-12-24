@@ -377,7 +377,7 @@ export class Parser {
     if (exported) { this.skipNewlines(); for (const decorator of this.decorators()) decorators.push(decorator); }
     if (exported && !topLevel) this.report("'export' solo es válido en el nivel superior");
     let result: number = -1;
-    if (this.check("let") || this.check("const") || (this.check("using") && this.softName(1))) result = this.variable(true);
+    if (this.check("let") || this.check("const") || (this.check("using") && (this.softName(1) || this.peek(1).kind == "[" || this.peek(1).kind == "{"))) result = this.variable(true);
     else if (this.check("function") || (this.check("async") && this.peek(1).kind == "function")) result = this.functionDeclaration(false);
     else if (this.accept("class")) result = this.classDeclaration(this.previous(), false);
     else if (this.accept("interface")) result = this.interfaceDeclaration(this.previous());
@@ -885,7 +885,7 @@ export class Parser {
         // { dir: { ciudad } } o { xs: [a, b] }: patrón anidado, como en TypeScript.
         if (!array && (this.check("{") || this.check("["))) {
           nestedLocal = "__nest" + numberToString(binding); this.nestedPattern(owner, nestedLocal, this.peek(0)); end = this.previous();
-        } else if (!array && this.softName(0)) {
+        } else if (!array && this.softName(0) && (!this.check("type") || this.word("type"))) {
           local = this.take(); end = local; this.skipNewlines();
           if (this.accept(":")) { this.skipNewlines(); this.attr(binding, AttributeKind.DeclaredType, this.typeName()); end = this.previous(); }
         } else { this.attr(binding, AttributeKind.DeclaredType, this.typeName()); end = this.previous(); }

@@ -366,7 +366,7 @@ test("bootstrap parser: import() con ruta literal (#415)", () => {
   const result = native('async function f(): Promise<void> { const m = await import("./lib"); }');
   assert.deepEqual(result.diagnostics, []);
   assert.deepEqual(result.nodes.filter(n => n.kind === "ImportDeclaration").map(n => n.attributes.find(a => a.name === "form")?.value), ["dynamic","dynamicLoad"]);
-  assert.ok(native('const p = import("./lib");').diagnostics.some((d: any) => d.message.includes("import() solo se admite")));
+  assert.ok(native('const p = import(ruta);').diagnostics.some((d: any) => d.message.includes("import() necesita la ruta escrita")));
 });
 test("bootstrap parser: arguments (#416)", () => {
   const result = native("function f(a: number, ...r: number[]): number { const arguments2 = 1; return arguments.length; } const arguments = 3;");
@@ -1077,7 +1077,6 @@ for (const [name, source, message] of [
   ["decorated export list", "@trace export {x};", "decoradores"],
   ["decorated default expression", "@trace export default 42;", "decoradores"],
   ["quoted exported name", "export {x as 'public-name'};", "nombre de import/export"],
-  ["import attributes remain unsupported", "import data from './m' with {type:'json'};", "terminador"],
 ] as const) test(`bootstrap parser native module diagnostics: ${name}`, () => {
   const result = native(source); assert.ok(result.diagnostics.some(item => item.message.includes(message)), JSON.stringify(result.diagnostics));
 });
@@ -1189,8 +1188,8 @@ test("bootstrap parser template preparation keeps empty segments and spans", () 
   assert.deepEqual(parts.map(t => [t.span.start.offset, t.span.end.offset]), [[1, 1], [5, 5], [9, 9]]);
 });
 test("bootstrap parser template adapter rebases lexical diagnostics", () => {
-  const source = 'const s=`🙂\n${$}`;';
-  assert.throws(() => prepareParserTokens(lex(source)), (error: any) => error instanceof LexError && error.diagnostics[0].span.start.offset === source.lastIndexOf("$") && error.diagnostics[0].span.start.line === 2);
+  const source = 'const s=`🙂\n${#}`;';
+  assert.throws(() => prepareParserTokens(lex(source)), (error: any) => error instanceof LexError && error.diagnostics[0].span.start.offset === source.lastIndexOf("#") && error.diagnostics[0].span.start.line === 2);
 });
 test("bootstrap parser templates: truncated calls, arrays and objects terminate with diagnostics", () => {
   for (const source of ['`${foo(}`;', '`${[1,}`;', '`${({a:})}`;']) {
@@ -1226,7 +1225,7 @@ test("bootstrap parser decorator spans preserve UTF-16, multiline arguments and 
   const label = decorators[0]; assert.equal(label.edges.filter(e => e.role === "args").length, 1);
 });
 for (const source of [
-  "@", "@trace", "@trace(", "@trace(1", "@trace(1,) function f():void{}",
+  "@", "@trace", "@trace(", "@trace(1", "@trace(1,,) function f():void{}",
   "class C{@trace}", "interface I{@trace}", "class C{@}", "interface I{@}",
   "@trace if(true){}", "@trace type X=number;", "@trace enum E{A}", "@trace union U{A}",
   "@trace using value=resource;", "@trace import './x';", "@trace export {value};",
@@ -1381,6 +1380,7 @@ test("sintaxis de TypeScript (estatic_ts#532)", () => {
   assert.ok(clean("a!.b; c![0]; void f();").some(node => node.kind === "UnaryExpression" && node.attributes.some(item => item.value === "value!")));
   clean("function f(type: string, of?: number,): void {}\nconst { type, default: d } = o;\nlet union = 1; union = 2;");
   clean("interface L<T> { readonly a: T; onProgress?(m: string): void }\ntype P<T>= { item: T };\nconst x = a\n  ? b\n  : c\n  || d;");
+  clean("import data from './m' with {type:'json'};\n@trace(1,) function g(): void {}\nconst {x:number, y: z} = o;");
   assert.match(nativeTokens(lex("z! = 3;")).diagnostics[0].message, /No se asigna a un valor con '!'/);
   assert.match(nativeTokens(lex("const m = import(ruta);")).diagnostics[0].message, /import\(\) necesita la ruta escrita/);
 });
