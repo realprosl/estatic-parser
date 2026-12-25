@@ -431,7 +431,11 @@ export class Parser {
         this.edge(result, EdgeRole.Value, this.expression());
       }
       this.setEnd(result, this.terminator());
-    } else if (this.check("case") || this.check("default")) {
+    } else if (this.check("identifier") && this.peek(0).lexeme == "throw" && !["=",".","newline",";","}","eof"].includes(this.peek(1).kind)) {
+      const keyword: rc<ParserToken> = this.take(); result = this.add(NodeKind.ThrowStatement, keyword, keyword);
+      this.edge(result, EdgeRole.Value, this.expression()); this.setEnd(result, this.terminator());
+    } else if (this.check("identifier") && this.peek(0).lexeme == "try" && this.moduleNextKind() == "{") result = this.tryStatement(this.take());
+    else if (this.check("case") || this.check("default")) {
       this.report("case/default requiere un switch"); result = this.add(NodeKind.ErrorNode, start, this.take());
     } else {
       const value: number = this.expression();
@@ -455,6 +459,31 @@ export class Parser {
     } else this.prependDecorators(decorated, decorators);
     return result;
   }
+  // try { … } catch (e) { … } finally { … }. El error llega a la variable del catch como su valor
+  // inicial (Form "caught"): así su ámbito y su uso son los de cualquier otra variable.
+  tryStatement(keyword: rc<ParserToken>): number {
+    const result: number = this.add(NodeKind.TryStatement, keyword, keyword); this.skipNewlines();
+    const body: number = this.block(this.expect("{")); this.edge(result, EdgeRole.Body, body); this.setEnd(result, this.node(body).end); let handled: boolean = false;
+    if (this.followingWord("catch")) {
+      this.skipNewlines(); this.take(); let variable: number = -1; handled = true;
+      if (this.accept("(")) {
+        const name: rc<ParserToken> = this.nameToken(); variable = this.add(NodeKind.VariableDeclaration, name, name); this.attr(variable, AttributeKind.Name, name.lexeme); this.attr(variable, AttributeKind.Mutable, "true");
+        // catch (e: unknown): el tipo escrito no cambia nada, siempre es Error.
+        if (this.accept(":")) { if (!["unknown","any","Error"].includes(this.peek(0).lexeme)) this.report("En catch solo vale unknown, any o Error: siempre se recibe un Error"); this.take(); }
+        const caught: number = this.add(NodeKind.LiteralExpression, name, name); this.attr(caught, AttributeKind.Form, "caught"); this.attr(caught, AttributeKind.LiteralType, "caught"); this.attr(caught, AttributeKind.Value, "");
+        this.edge(variable, EdgeRole.Initializer, caught); this.expect(")");
+      }
+      this.skipNewlines(); const handler: number = this.block(this.expect("{"));
+      if (variable >= 0) { let edges: AstEdge[] = [new AstEdge(EdgeRole.Statements, variable)]; for (const edge of this.nodes[handler].edges) edges.push(edge); this.nodes[handler].edges = edges; }
+      this.edge(result, EdgeRole.Handler, handler); this.setEnd(result, this.node(handler).end);
+    }
+    if (this.followingWord("finally")) {
+      this.skipNewlines(); this.take(); this.skipNewlines(); const last: number = this.block(this.expect("{")); this.edge(result, EdgeRole.Finalizer, last); this.setEnd(result, this.node(last).end); handled = true;
+    }
+    if (!handled) this.reportAt(keyword, "Un try necesita catch o finally");
+    return result;
+  }
+  followingWord(value: string): boolean { let at: number = 0; while (this.peek(at).kind == "newline") at = at + 1; return this.peek(at).kind == "identifier" && this.peek(at).lexeme == value; }
   word(value: string): boolean {
     const token: rc<ParserToken> = this.peek(0);
     return token.lexeme == value && (token.kind == "identifier" || token.kind == "type" || token.kind == value);
