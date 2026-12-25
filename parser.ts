@@ -20,6 +20,10 @@ export function escapeLiteralValue(value: string): string {
 // E1002; queda vacío y el checker lo infiere de sus return.
 let inferReturnTypes: boolean = false;
 export function setInferReturnTypes(value: boolean): void { inferReturnTypes = value; }
+// --infer-returns: una función con cuerpo y sin `: Tipo` se queda sin tipo escrito y lo deduce
+// el checker. El cargador lo pone para cada fichero, según el modo de su proyecto o librería.
+let deduceReturnTypes: boolean = false;
+export function setDeduceReturnTypes(value: boolean): void { deduceReturnTypes = value; }
 
 export class ParserToken {
   kind: string; lexeme: string;
@@ -194,10 +198,11 @@ export class Parser {
   // #494: sin `: Tipo`, una función o un método con cuerpo que no tiene ningún
   // `return valor` devuelve void (Promise<void> si es async). En el resto de
   // casos (devuelve algo, generador, firma sin cuerpo o decorada) se exige.
-  inferredReturn(annotation: string, at: rc<ParserToken>, subject: string, isAsync: boolean, allowed: boolean): string {
+  inferredReturn(annotation: string, at: rc<ParserToken>, subject: string, isAsync: boolean, allowed: boolean, body: boolean): string {
     if (annotation != "") return annotation;
     if (inferReturnTypes) return "";
     if (allowed && this.valueReturns == 0) return isAsync ? "Promise<void>" : "void";
+    if (deduceReturnTypes && body) return "";
     this.reportAt(at, this.missingReturnType(subject)); return "<error>";
   }
   missingReturnType(subject: string): string {
@@ -1203,7 +1208,7 @@ export class Parser {
     if (this.accept(";")) { body = this.add(NodeKind.BlockStatement, this.previous(), this.previous()); this.attr(body, AttributeKind.Form, "signature"); }
     else { const open: rc<ParserToken> = this.expect("{"); this.argumentOwners.push(result); body = this.withPatterns(result, this.block(open)); this.argumentOwners.pop(); }
     this.generatorBody = outerGenerator;
-    const inferred: string = this.inferredReturn(annotation, at, anonymous ? "La función" : "La función '" + name.lexeme + "'", isAsync, !signature && !generator && decorators.length == 0);
+    const inferred: string = this.inferredReturn(annotation, at, anonymous ? "La función" : "La función '" + name.lexeme + "'", isAsync, !signature && !generator && decorators.length == 0, !signature);
     this.nodes[result].attributes[slot] = new AstAttribute(AttributeKind.ReturnType, inferred);
     this.valueReturns = outerReturns;
     this.edge(result, EdgeRole.Body, body); this.setEnd(result, this.node(body).end); return result;
@@ -1253,7 +1258,7 @@ export class Parser {
           const open: rc<ParserToken> = this.expect("{"); this.argumentOwners.push(item); const body: number = this.withPatterns(item, this.block(open)); this.argumentOwners.pop();
           let inferred: string = annotation;
           if (isConstructor) { if (inferred == "") inferred = "void"; }
-          else inferred = this.inferredReturn(annotation, at, "El método '" + member.lexeme + "'", isAsync, memberDecorators.length == 0);
+          else inferred = this.inferredReturn(annotation, at, "El método '" + member.lexeme + "'", isAsync, memberDecorators.length == 0, true);
           this.nodes[item].attributes[slot] = new AstAttribute(AttributeKind.ReturnType, inferred);
           this.valueReturns = outerReturns;
           this.edge(item, EdgeRole.Body, body); this.setEnd(item, this.node(body).end);
@@ -2152,7 +2157,14 @@ export class Parser {
         const item: number = this.add(NodeKind.InterfaceField, property.start, property.start); this.attr(item, AttributeKind.Name, property.get(AttributeKind.Key));
         this.attr(item, AttributeKind.Type, "$valueof$" + numberToString(value)); this.attr(item, AttributeKind.Optional, "false"); this.edge(shape, EdgeRole.Fields, item);
       }
-      this.objectTypes.push(shape); this.attr(result, AttributeKind.DeclaredType, shapeName);
+      // Deduciendo retornos, un { a, b } de algo genérico puede salir de la función: su interfaz
+      // lleva los mismos parámetros de tipo, como la de un tipo { a: A; b: B } escrito.
+      let used: string[] = [];
+      if (deduceReturnTypes || inferReturnTypes) for (let at: number = this.genericNames.length - 1; at >= 0; at = at - 1) if (!used.includes(this.genericNames[at])) {
+        used.push(this.genericNames[at]); const parameter: number = this.add(NodeKind.TypeParameter, token, token); this.attr(parameter, AttributeKind.Name, this.genericNames[at]);
+        if (this.genericConstraints[at] != "") this.attr(parameter, AttributeKind.Constraint, this.genericConstraints[at]); this.edge(shape, EdgeRole.TypeParameters, parameter);
+      }
+      this.objectTypes.push(shape); this.attr(result, AttributeKind.DeclaredType, used.length == 0 ? shapeName : shapeName + "<" + used.join(",") + ">");
       return result;
     }
     if (token.kind == "new") {
