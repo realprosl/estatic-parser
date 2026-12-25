@@ -1214,7 +1214,7 @@ export class Parser {
     const name: rc<ParserToken> = anonymous ? this.peek(0) : this.expect("identifier"); const result: number = this.add(NodeKind.ClassDeclaration, keyword, name);
     this.prependDecorators(result, decorators);
     if (anonymous) this.attr(result, AttributeKind.Anonymous, "true"); else this.attr(result, AttributeKind.Name, name.lexeme);
-    this.typeParameters(result, true); this.expect("{");
+    this.typeParameters(result, true); this.heritage(result, true); this.expect("{");
     while (!this.check("}") && !this.check("eof")) {
       this.skipNewlines(); if (this.check("}") || this.check("eof")) break;
       if (!this.accept(";")) {
@@ -1224,6 +1224,10 @@ export class Parser {
         let access: string = "";
         if (this.check("public") || this.check("private") || this.check("protected")) access = this.take().lexeme;
         let isReadonly: boolean = this.accept("readonly"); const isStatic: boolean = this.accept("static");
+        // override solo dice que se sabe que se está cambiando algo heredado: hace falta heredar.
+        if (this.check("identifier") && this.peek(0).lexeme == "override" && ["identifier","readonly","async"].includes(this.peek(1).kind)) {
+          const word: rc<ParserToken> = this.take(); if (this.get(result, AttributeKind.Extends) == "") this.reportAt(word, "'override' necesita una clase con extends");
+        }
         if (!isReadonly) isReadonly = this.accept("readonly");
         // `async metodo()`: `async` solo es modificador si le sigue el nombre del método.
         let isAsync: boolean = false;
@@ -1256,8 +1260,15 @@ export class Parser {
           this.edge(result, EdgeRole.Methods, item);
         } else {
           if (isAsync) this.report("'async' solo puede ir delante de un método");
-          this.expect(":"); this.attr(item, AttributeKind.Type, this.typeName());
-          if (this.accept("=")) this.edge(item, EdgeRole.DefaultValue, this.expression());
+          // campo?: T es campo: T | undefined, que empieza en undefined.
+          const optional: boolean = this.accept("?"); if (optional) this.attr(item, AttributeKind.Optional, "true"); const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.Type, "");
+          let written: string = ""; if (optional || this.check(":") || !this.check("=")) { this.expect(":"); written = this.typeName(); if (optional) written = written + " | undefined"; }
+          if (this.accept("=")) {
+            const value: number = this.expression(); this.edge(item, EdgeRole.DefaultValue, value);
+            // name = "MiError": el tipo de un literal se ve en el propio literal.
+            if (written == "") { written = this.literalFieldType(value); if (written == "") this.reportAt(member, "El campo '" + member.lexeme + "' necesita tipo: solo se deduce de un texto, un número o un booleano"); }
+          } else if (optional) { const none: number = this.add(NodeKind.IdentifierExpression, member, member); this.attr(none, AttributeKind.Name, "undefined"); this.edge(item, EdgeRole.DefaultValue, none); }
+          this.nodes[item].attributes[slot] = new AstAttribute(AttributeKind.Type, written);
           this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Fields, item);
         }
         if (this.current == before) { this.report("Miembro de clase no reconocido"); this.take(); }
@@ -1373,11 +1384,29 @@ export class Parser {
     for (const part of text.split(" | ")) { if (part.startsWith("$lit:string=")) keys.push(part.slice(12, part.length)); else this.report("Las claves de Pick/Omit/Record tienen que ser literales de string (\"a\" | \"b\")"); }
     return keys;
   }
+  // extends A, B y, en una clase, implements C, D. Los tipos quedan como texto, uno por atributo.
+  heritage(owner: number, isClass: boolean): void {
+    if (this.followedByNewline("extends") || (isClass && this.followedByNewline("implements"))) this.skipNewlines();
+    if (this.accept("extends")) {
+      const before: rc<ParserToken> = this.peek(0); let count: number = 0;
+      while (true) { this.skipNewlines(); this.attr(owner, AttributeKind.Extends, this.typeName()); count = count + 1; if (!this.accept(",")) break; }
+      if (isClass && count > 1) this.reportAt(before, "Una clase solo puede extender una");
+      if (isClass && this.followedByNewline("implements")) this.skipNewlines();
+    }
+    if (isClass && this.acceptWord("implements")) while (true) { this.skipNewlines(); this.attr(owner, AttributeKind.Implements, this.typeName()); if (!this.accept(",")) break; }
+    if (this.followedByNewline("{")) this.skipNewlines();
+  }
+  followedByNewline(value: string): boolean { let at: number = 0; while (this.peek(at).kind == "newline") at = at + 1; return at > 0 && (this.peek(at).kind == value || (this.peek(at).kind == "identifier" && this.peek(at).lexeme == value)); }
+  literalFieldType(id: number): string {
+    const n: rc<AstNode> = this.node(id); if (nodeKindName(n.kind).startsWith("Template")) return "string";
+    if (n.kind == NodeKind.UnaryExpression && this.get(id, AttributeKind.Operator) == "-") return "number";
+    const kept: string = n.kind == NodeKind.LiteralExpression ? this.get(id, AttributeKind.LiteralType) : ""; return ["string","number","boolean"].includes(kept) ? kept : "";
+  }
   interfaceDeclaration(keyword: rc<ParserToken>): number {
     const decorators: number[] = this.decorators();
     const name: rc<ParserToken> = this.expect("identifier"); const result: number = this.add(NodeKind.InterfaceDeclaration, keyword, name);
     this.prependDecorators(result, decorators);
-    this.attr(result, AttributeKind.Name, name.lexeme); this.typeParameters(result, false); this.expect("{");
+    this.attr(result, AttributeKind.Name, name.lexeme); this.typeParameters(result, false); this.heritage(result, false); this.expect("{");
     let indexType: string = ""; let members: number = 0;
     while (!this.check("}") && !this.check("eof")) {
       this.skipNewlines(); if (this.check("}") || this.check("eof")) break;
@@ -1404,7 +1433,7 @@ export class Parser {
     }
     const close: rc<ParserToken> = this.expect("}"); this.setEnd(result, close);
     // #232: una interfaz que solo es una index signature es un Record (diccionario).
-    if (indexType != "" && members == 0) { this.setKind(result, NodeKind.TypeAliasDeclaration); this.attr(result, AttributeKind.Type, indexType); }
+    if (indexType != "" && members == 0 && this.get(result, AttributeKind.Extends) == "") { this.setKind(result, NodeKind.TypeAliasDeclaration); this.attr(result, AttributeKind.Type, indexType); }
     // Con campos fijos, el resto de claves va a un campo oculto #resto (un Map).
     else if (indexType != "") {
       const rest: number = this.add(NodeKind.InterfaceField, close, close); this.attr(rest, AttributeKind.Name, "#resto");
