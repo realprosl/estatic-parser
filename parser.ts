@@ -1976,7 +1976,7 @@ export class Parser {
       else right = this.binary(kind == "**" ? this.precedence(kind) : this.precedence(kind) + 1);
       if (kind == "**" && this.node(left).kind == NodeKind.UnaryExpression && this.node(left).end.offset == before.offset) this.reportAt(op,"E1004: Como en TypeScript, el operando izquierdo de '**' no puede ser una expresión unaria: usa paréntesis, (-a) ** b");
       this.leave(); const parent: number = this.add(NodeKind.BinaryExpression, this.node(left).start, this.node(right).end);
-      this.attr(parent, AttributeKind.Operator, kind); if ((kind == "==" || kind == "!=") && op.endOffset - op.offset == 2 && (this.absent(left) || this.absent(right) || (this.node(left).kind != NodeKind.LiteralExpression && this.node(right).kind != NodeKind.LiteralExpression))) this.attr(parent, AttributeKind.Form, "loose");
+      this.attr(parent, AttributeKind.Operator, kind); if ((kind == "==" || kind == "!=") && op.endOffset - op.offset == 2) this.attr(parent, AttributeKind.Form, "loose");
       this.edge(parent, EdgeRole.Left, left); this.edge(parent, EdgeRole.Right, right); left = parent; this.continues(operators);
     }
     return left;
