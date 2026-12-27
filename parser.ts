@@ -11,6 +11,8 @@ export function escapeLiteralValue(value: string): string {
     if (c == "\\") result = result + "\\\\";
     else if (c == "|") result = result + "\\|";
     else if (c == "=") result = result + "\\=";
+    // Los signos con los que se leen los tipos ("<", ",", "[]"…) van como una letra: nadie los confunde con un tipo.
+    else if ("<>()[],&#@".includes(c, 0)) result = result + "\\" + "lgocbdmaht".charAt("<>()[],&#@".indexOf(c, 0));
     else result = result + c;
   }
   return result;
@@ -1198,7 +1200,24 @@ export class Parser {
           this.report("Se esperaba un valor por defecto del parámetro");
           const missing: number = this.add(NodeKind.ErrorNode, this.peek(0), this.peek(0)); this.edge(param, EdgeRole.DefaultValue, missing);
         } else {
-          const value: number = this.expression(); this.edge(param, EdgeRole.DefaultValue, value);
+          const value: number = this.expression();
+          // (a, b = 1) => …: b puede faltar al llamarla, también si la flecha se guarda en una variable. Es un
+          // parámetro T | undefined y, en el cuerpo, let b = <parámetro> ?? 1. Con null, ?? no distinguiría los dos vacíos.
+          if (arrow && !variadic && !containsWord(annotation, "null")) {
+            const inner: string = annotation == "" ? "$valueof$" + numberToString(value) : annotation; const slotName: string = pattern >= 0 ? parameterName : "__arg" + numberToString(param);
+            for (let at: number = 0; at < this.nodes[param].attributes.length; at = at + 1) {
+              if (this.nodes[param].attributes[at].name == AttributeKind.Type) this.nodes[param].attributes[at].value = (inner.includes("=>") ? "(" + inner + ")" : inner) + " | undefined";
+              if (this.nodes[param].attributes[at].name == AttributeKind.Name) this.nodes[param].attributes[at].value = slotName;
+            }
+            const either: number = this.add(NodeKind.BinaryExpression, start, this.node(value).end); this.attr(either, AttributeKind.Operator, "??"); this.edge(either, EdgeRole.Left, this.hiddenName(slotName, start)); this.edge(either, EdgeRole.Right, value);
+            if (pattern >= 0) { let edges: AstEdge[] = []; for (const edge of this.nodes[pattern].edges) edges.push(edge.role == EdgeRole.Initializer ? new AstEdge(EdgeRole.Initializer, either) : edge); this.nodes[pattern].edges = edges; }
+            else {
+              const local: number = this.add(NodeKind.VariableDeclaration, start, this.node(value).end); this.attr(local, AttributeKind.Name, parameterName); this.attr(local, AttributeKind.Mutable, "true"); if (annotation != "") this.attr(local, AttributeKind.DeclaredType, annotation);
+              this.edge(local, EdgeRole.Initializer, either); this.patternOwners.push(owner); this.patternDeclarations.push(local);
+            }
+            this.setEnd(param, this.previous()); this.edge(owner, EdgeRole.Params, param); if (!this.accept(",")) break; continue;
+          }
+          this.edge(param, EdgeRole.DefaultValue, value);
           if (inferred && pattern < 0) for (let at: number = 0; at < this.nodes[param].attributes.length; at = at + 1) if (this.nodes[param].attributes[at].name == AttributeKind.Type) this.nodes[param].attributes[at].value = "$valueof$" + numberToString(value);
         }
       }
@@ -2588,5 +2607,5 @@ export function containsWord(text: string, word: string): boolean {
   }
   return false;
 }
-function wordCode(code: number): boolean { return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36; }
+function wordCode(code: number): boolean { return code >= 128 || (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36; }
 function simpleTypeName(text: string): boolean { if (text.length == 0) return false; for (let at: number = 0; at < text.length; at = at + 1) if (!wordCode(text.charCodeAt(at)) || text.charCodeAt(at) == 36) return false; return true; }
