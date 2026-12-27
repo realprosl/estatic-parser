@@ -527,7 +527,11 @@ export class Parser {
       result = this.add(kind, keyword, keyword);
       if (keyword.kind == "delete") {
         const target: number = this.expression(); this.edge(result, EdgeRole.Target, target);
-        if (this.node(target).kind != NodeKind.IndexExpression) this.report("delete requiere un acceso por índice");
+        // delete o.x, con x opcional, es o.x = undefined: un campo opcional sin valor no existe.
+        if (this.node(target).kind == NodeKind.MemberExpression) {
+          const store: number = this.add(NodeKind.AssignmentExpression, this.node(target).start, this.node(target).end); this.edge(store, EdgeRole.Target, target); this.edge(store, EdgeRole.Value, this.hiddenName("undefined", keyword));
+          this.setKind(result, NodeKind.ExpressionStatement); this.nodes[result].edges = [new AstEdge(EdgeRole.Expression, store)];
+        } else if (this.node(target).kind != NodeKind.IndexExpression) this.report("delete requiere un acceso por índice o un campo opcional");
       } else if (keyword.kind == "return" && !this.check(";") && !this.check("newline") && !this.check("}") && !this.check("eof")) {
         this.valueReturns = this.valueReturns + 1;
         const value: number = this.expression(); this.edge(result, EdgeRole.Value, value); this.spareAwait(result, value);
@@ -601,7 +605,7 @@ export class Parser {
     return this.peek(cursor).kind;
   }
   moduleName(): rc<ParserToken> {
-    if (this.check("identifier") || this.check("default") || this.word("type")) return this.take();
+    if (this.check("identifier") || this.check("default") || this.word("type") || (this.softName(0) && [",","}","newline"].includes(this.peek(1).kind))) return this.take();
     this.report("Se esperaba un nombre de import/export"); return this.peek(0);
   }
   moduleEnd(): rc<ParserToken> {
@@ -1457,6 +1461,7 @@ export class Parser {
         } else {
           if (isAsync) this.report("'async' solo puede ir delante de un método"); if (generator) this.report("'*' solo puede ir delante de un método");
           // campo?: T es campo: T | undefined, que empieza en undefined.
+          if (this.check("!") && this.peek(1).kind == ":") { this.take(); this.attr(item, AttributeKind.Form, "definite"); } // campo!: T: se le da valor antes de usarlo
           const optional: boolean = this.accept("?"); if (optional) this.attr(item, AttributeKind.Optional, "true"); const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.Type, "");
           let written: string = ""; if (optional || this.check(":") || !this.check("=")) { this.expect(":"); written = this.typeName(); if (optional) written = (written.includes("=>") ? "(" + written + ")" : written) + " | undefined"; }
           if (this.accept("=")) {
@@ -1650,6 +1655,15 @@ export class Parser {
       members = members + 1;
       const before: number = this.current; const memberDecorators: number[] = this.decorators();
       if (this.check("}") || this.check("eof")) { this.report("El decorador necesita un miembro de interface"); break; }
+      // get x(): T; set x(v: T); es el campo x: T (readonly si solo hay get).
+      if (this.check("identifier") && ["get","set"].includes(this.peek(0).lexeme) && this.peek(2).kind == "(" && (this.peek(1).kind == "identifier" || this.keywordWord(this.peek(1)))) {
+        const reads: boolean = this.take().lexeme == "get"; const word: rc<ParserToken> = this.take(); this.expect("("); let valueType: string = "";
+        if (!reads) { this.nameToken(); this.expect(":"); valueType = this.typeName(); } this.expect(")"); if (reads) { this.expect(":"); valueType = this.typeName(); } let known: number = -1;
+        for (const edge of this.node(result).edges) if (edge.role == EdgeRole.Fields && this.get(edge.node, AttributeKind.Name) == word.lexeme) known = edge.node;
+        if (known < 0) { const field: number = this.add(NodeKind.InterfaceField, word, word); this.attr(field, AttributeKind.Name, word.lexeme); if (reads) this.attr(field, AttributeKind.Readonly, "true"); this.attr(field, AttributeKind.Type, valueType); this.attr(field, AttributeKind.Optional, "false"); this.edge(result, EdgeRole.Fields, field); }
+        else { let kept: AstAttribute[] = []; for (const item of this.nodes[known].attributes) if (item.name != AttributeKind.Readonly) kept.push(item); this.nodes[known].attributes = kept; }
+        this.terminator(); continue;
+      }
       const fixed: boolean = this.readonlyField(); const member: rc<ParserToken> = this.symbolAhead() ? this.symbolName() : this.fieldName();
       const item: number = this.add(NodeKind.InterfaceField, member, member); this.attr(item, AttributeKind.Name, member.lexeme); if (fixed) this.attr(item, AttributeKind.Readonly, "true");
       this.prependDecorators(item, memberDecorators);
@@ -1842,6 +1856,7 @@ export class Parser {
   literalType(): string {
     const token: rc<ParserToken> = this.peek(0);
     if (token.kind == "string") { this.take(); return "$lit:string=" + escapeLiteralValue(token.lexeme); }
+    if (token.kind == "-" && this.peek(1).kind == "number") { this.take(); return "$lit:number=" + escapeLiteralValue("-" + this.numericText(this.take())); }
     if (token.kind == "number") { this.take(); return "$lit:number=" + escapeLiteralValue(this.numericText(token)); }
     if (token.kind == "true" || token.kind == "false") { this.take(); return "$lit:boolean=" + token.lexeme; }
     return "";
@@ -1963,7 +1978,8 @@ export class Parser {
     // Un `&` seguido de otro tipo sigue siendo una interseccion (`A & B`), y un
     // `*` seguido de un operando sigue siendo una multiplicacion (`x as n * 2`).
     //   T^ -> rc<T>   const T^ -> constRc<T>   (#243)
-    while ((this.check("&") || this.check("*") || this.check("^") || this.check("~")) && (this.memoryModifierEnd(this.peek(1).kind) || ((this.check("^") || this.check("~")) && this.peek(1).kind == "["))) {
+    // `A & {` con espacios es una intersección; `T& {`, el tipo de retorno de una función.
+    while (!(this.check("&") && this.peek(1).kind == "{" && this.peek(0).offset != this.previous().endOffset) && (this.check("&") || this.check("*") || this.check("^") || this.check("~")) && (this.memoryModifierEnd(this.peek(1).kind) || ((this.check("^") || this.check("~")) && this.peek(1).kind == "["))) {
       const modifier: string = this.take().kind; const pointer: boolean = modifier == "*";
       // Un rc sí puede ir en un array: T^[] es rc<T>[].
       //   T~ -> weak<T>   (#244)
@@ -2215,6 +2231,8 @@ export class Parser {
     if ((this.check("++") || this.check("--")) && this.peek(0).line == this.node(operand).end.endLine) operand = this.update(operand,this.take(),false);
     if (this.check("as") || this.check("satisfies")) {
       const op: rc<ParserToken> = this.take();
+      // Con algo que no es un literal dentro, `as const` no cambia el valor y su tipo es el de siempre.
+      if (op.kind == "as" && this.check("const") && (deduceReturnTypes || inferReturnTypes) && !this.constant(operand)) { this.take(); return operand; }
       // #234: `x as const` es `x as <su tipo exacto>`: literales, tuplas y campos readonly.
       const annotation: string = op.kind == "as" && this.accept("const") ? this.constType(operand) : this.typeName();
       const next: rc<ParserToken> = this.peek(0);
@@ -2224,6 +2242,11 @@ export class Parser {
       this.edge(result, op.kind == "as" ? EdgeRole.Expression : EdgeRole.Operand, operand); return result;
     }
     return operand;
+  }
+  constant(id: number): boolean {
+    const n: rc<AstNode> = this.node(id); if (n.kind == NodeKind.LiteralExpression) return ["string","number","boolean"].includes(this.get(id, AttributeKind.LiteralType)); if (n.edges.length == 0) return false;
+    if (n.kind == NodeKind.ArrayLiteralExpression) { for (const edge of n.edges) if (!this.constant(edge.node)) return false; return true; } if (n.kind != NodeKind.ObjectLiteralExpression) return false;
+    for (const edge of n.edges) { const value: number = bindingChildOf(this.node(edge.node), EdgeRole.Value); if (this.node(edge.node).kind != NodeKind.ObjectProperty || value < 0 || !this.constant(value)) return false; } return true;
   }
   // El tipo de `literal as const`: un literal, una tupla de esos tipos o un tipo
   // objeto con los campos readonly. Solo con literales (no variables ni llamadas).
