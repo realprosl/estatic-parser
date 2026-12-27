@@ -1056,7 +1056,7 @@ export class Parser {
         this.report("El destructuring necesita un inicializador");
         const missing: number = this.add(NodeKind.ErrorNode, this.peek(0), this.peek(0)); this.edge(result, EdgeRole.Initializer, missing);
       } else this.edge(result, EdgeRole.Initializer, this.expression());
-      this.finishPattern(result, this.get(result, AttributeKind.DeclaredType));
+      this.absentDefaults(result); this.finishPattern(result, this.get(result, AttributeKind.DeclaredType));
       this.setEnd(result, terminated ? this.terminator() : this.previous()); return result;
     }
     const keyword: rc<ParserToken> = this.take(); const name: rc<ParserToken> = this.nameToken();
@@ -1078,6 +1078,17 @@ export class Parser {
     if (typed && kind == NodeKind.VariableDeclaration && keyword.kind == "let" && !this.check("=")) { this.moreVariables(result, keyword); this.setEnd(result, terminated ? this.terminator() : this.previous()); return result; }
     this.expect("="); this.skipNewlines(); this.edge(result, EdgeRole.Initializer, this.expression()); this.moreVariables(result, keyword);
     this.setEnd(result, terminated ? this.terminator() : this.previous()); return result;
+  }
+  // const { a, b = 2 } = { a: 1 }: el literal no tiene b, así que b es siempre su valor por defecto: pasa al literal.
+  absentDefaults(pattern: number): void {
+    const literal: number = this.bindingOf(pattern, EdgeRole.Initializer); if (this.get(pattern, AttributeKind.Pattern) != "object" || this.node(literal).kind != NodeKind.ObjectLiteralExpression || this.get(literal, AttributeKind.DeclaredType) == "") return;
+    let keys: string[] = []; for (const edge of this.node(literal).edges) keys.push(this.get(edge.node, AttributeKind.Key)); let shape: number = -1; for (const item of this.objectTypes) if (this.get(item, AttributeKind.Name) == "__Lit" + numberToString(literal)) shape = item; if (shape < 0) return;
+    for (const edge of this.node(pattern).edges) if (edge.role == EdgeRole.ObjectBindings) {
+      const key: string = this.get(edge.node, AttributeKind.Property); const value: number = bindingChildOf(this.node(edge.node), EdgeRole.DefaultValue); if (value < 0 || keys.includes(key)) continue; const start: rc<ParserToken> = this.node(value).start;
+      const property: number = this.add(NodeKind.ObjectProperty, start, this.node(value).end); this.attr(property, AttributeKind.Key, key); this.edge(property, EdgeRole.Value, value); this.edge(literal, EdgeRole.Properties, property);
+      const field: number = this.add(NodeKind.InterfaceField, start, start); this.attr(field, AttributeKind.Name, key); this.attr(field, AttributeKind.Type, "$valueof$" + numberToString(value)); this.attr(field, AttributeKind.Optional, "false"); this.edge(shape, EdgeRole.Fields, field);
+      let kept: AstEdge[] = []; for (const other of this.node(edge.node).edges) if (other.role != EdgeRole.DefaultValue) kept.push(other); this.nodes[edge.node].edges = kept;
+    }
   }
   // let a = 1, b = 2: cada una es una declaración, detrás de la primera.
   moreVariables(first: number, keyword: rc<ParserToken>): void {
