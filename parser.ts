@@ -1861,7 +1861,7 @@ export class Parser {
     let cursor: number = this.check("async") && this.peek(1).kind != "=>" ? 1 : 0;
     if (this.softName(cursor) && this.peek(cursor + 1).kind == "=>") return true;
     if (this.peek(cursor).kind != "(") return false;
-    let depth: number = 0;
+    const inside: number = cursor + 1; let depth: number = 0;
     while (this.peek(cursor).kind != "eof") {
       const kind: string = this.peek(cursor).kind;
       if (kind == "(") depth = depth + 1;
@@ -1871,8 +1871,10 @@ export class Parser {
     cursor = cursor + 1;
     if (this.peek(cursor).kind == "=>") return true;
     if (this.peek(cursor).kind != ":") return false;
+    // c ? (a?.b) : xs.map((x) => x): lo de dentro no son parámetros, y una llamada no es un tipo.
+    if (this.softName(inside) && ![",", ":", "?", "=", ")"].includes(this.peek(inside + 1).kind)) return false;
     while (this.peek(cursor).kind != "eof" && this.peek(cursor).kind != ";" && this.peek(cursor).kind != "{" && this.peek(cursor).kind != "newline") {
-      if (this.peek(cursor).kind == "=>") return true;
+      if (this.peek(cursor).kind == "=>") return true; if (this.peek(cursor).kind == "(" && this.peek(cursor - 1).kind == "identifier" && this.peek(cursor - 1).endOffset == this.peek(cursor).offset) return false;
       // #369: `Promise<void>=>` llega como `>=` `>` contiguos.
       if ((this.peek(cursor).kind == ">=" || this.peek(cursor).kind == ">>=") && this.peek(cursor+1).kind == ">" && this.peek(cursor+1).offset == this.peek(cursor).endOffset) return true;
       cursor = cursor + 1;
