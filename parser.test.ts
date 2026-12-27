@@ -683,7 +683,7 @@ for (const [name, source] of [
   ["missing initializer", "let x:number=;"], ["missing variable name", "let =1;"],
   ["missing right parenthesis", "print(1;"], ["missing right brace", "function f():void{"],
   ["missing type", "let x:=1;"], ["invalid assignment target", "1=2;"],
-  ["missing terminator", "let x=1 let y=2;"], ["invalid delete", "delete obj.field;"],
+  ["missing terminator", "let x=1 let y=2;"], ["invalid delete", "delete obj;"],
   ["nested export", "function f():void{export const x=1;}"], ["invalid await for", "for await(;;)break;"],
   ["unterminated generic", "let x:Box<number=1;"], ["unexpected close", "} } }"],
   ["missing object value", "const x={key:};"], ["missing ternary colon", "a?b;"],
