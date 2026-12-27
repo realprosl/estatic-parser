@@ -1,5 +1,6 @@
 import { ParserToken, inspectAst } from "./parser";
 import { argument, argumentCount, exitProcess } from "estatic:process/args";
+import { readFileSync } from "estatic:fs";
 
 // Decimal conversion is only for the host-to-demo token transport.
 function decimal(text: string): number {
@@ -29,6 +30,14 @@ function demonstrateParser(tokens: rc<ParserToken>[]): void { print(inspectAst(t
 let tokens: rc<ParserToken>[] = [];
 if (argumentCount() == 2 && argument(1) == "--empty") {
   // Exercise the public empty-input contract without selecting the demo.
+} else if (argumentCount() == 3 && argument(1) == "--tokens-file") {
+  // Los tokens de un fuente grande no caben en los argumentos (2 MB): cada registro va con su tamaño delante.
+  const file = readFileSync(argument(2)); if (!file.isOk()) badTransport(); const text: string = file.value(); let cursor: number = 0;
+  while (cursor < text.length) {
+    const colon: number = text.indexOf(":", cursor); if (colon <= cursor) badTransport();
+    const size: number = decimal(text.slice(cursor, colon)); if (size > text.length - colon - 1) badTransport();
+    tokens.push(decodeToken(text.slice(colon + 1, colon + 1 + size))); cursor = colon + 1 + size;
+  }
 } else if (argumentCount() > 1) {
   if (argument(1) != "--tokens") badTransport();
   for (let i: number = 2; i < argumentCount(); i = i + 1) tokens.push(decodeToken(argument(i)));

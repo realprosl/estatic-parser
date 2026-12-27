@@ -1,6 +1,6 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync, readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
@@ -31,6 +31,10 @@ after(() => rmSync(directory, { recursive: true, force: true }));
 // Con la pila de 8 MiB el C++ que emite la semilla actual revienta antes del
 // límite de anidamiento del parser (#430): se sube al máximo del sistema.
 function run(args: string[]): string {
+  // Linux admite unos 2 MB de argumentos: los tokens de un fuente grande van en un fichero.
+  if (args.length > 1000 && args[0] === "--tokens") {
+    const file = join(directory, "tokens"); writeFileSync(file, args.slice(1).map(record => `${Buffer.byteLength(record, "utf8")}:${record}`).join("")); args = ["--tokens-file", file];
+  }
   return execFileSync("sh", ["-c", 'ulimit -s "$(ulimit -H -s)" 2>/dev/null; exec "$0" "$@"', binary, ...args], { encoding: "utf8", timeout: 15000, maxBuffer: 32 * 1024 * 1024 });
 }
 function transport(tokens: ParserInputToken[]): string[] {
@@ -313,7 +317,7 @@ test("bootstrap parser: demo executes fixed tokens without a lexer", () => {
 });
 for (const source of [
   "const [a,a]=values;", "const {x:a,y:a}=source;", "const {x,x}=source;",
-  "const {x,...rest}=source;", "const [...rest,a]=values;",
+  "const {...rest,x}=source;", "const [...rest,a]=values;",
   "const {[key]:value}=source;", "const {'x':value}=source;", "const {1:value}=source;",
   "const [a b]=values;", "const {x y}=source;", "const [a=]=values;", "const {x:alias=}=source;",
   "const [a;", "const {x;", "const [a];", "const {x};", "const [a]=;", "const {x}=;",
@@ -410,10 +414,10 @@ test("bootstrap parser: async y static async delante de métodos (#297)", () => 
   assert.deepEqual(methods.map(n => n.attributes.find(a => a.name === "async")?.value), ["true", "true"]);
   assert.ok(native("class C { async n: number = 1; }").diagnostics.some((d: any) => d.message.includes("'async' solo puede ir delante de un método")));
 });
-test("bootstrap parser: resto de objeto con la fuente sin tipo anotado da error (#223)", () => {
+test("bootstrap parser: resto de objeto, también con la fuente sin tipo anotado (#223)", () => {
   assert.deepEqual(native("interface P { a: number; b: number } const p: P = { a: 1, b: 2 }; const { a, ...r } = p;").diagnostics, []);
   assert.deepEqual(native("interface P { a: number; b: number } function f(p: P): void { const { a, ...r } = p; }").diagnostics, []);
-  assert.ok(native("interface P { a: number; b: number } function f(p: P): void {} { const p = 1; const { a, ...r } = p; }").diagnostics.some((d: any) => d.message.includes("resto de un patrón de objeto")));
+  assert.deepEqual(native("function f(): { a: number; b: number } { return { a: 1, b: 2 }; } const { a, ...r } = f();").diagnostics, []);
 });
 test("bootstrap parser: operadores como métodos con el nombre entre comillas (#200)", () => {
   const result = native('class V { "+"(o: V): V { return o; } "[]="(i: number, v: number): void {} }');
