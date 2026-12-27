@@ -346,6 +346,7 @@ export class Parser {
     }
     if (this.usesGlobal("RegExp")) this.implicitImport(program, "RegExp", "estatic:regexp"); if (this.usesGlobal("Number")) this.implicitImport(program, "Number", "estatic:number");
     for (const name of ["parseInt", "parseFloat", "isNaN", "isFinite", "NaN", "Infinity"]) if (this.usesGlobal(name)) this.implicitImport(program, name, "estatic:number", name);
+    if (this.filledArrays()) this.implicitImport(program, "__filled", "estatic:number", "__filled");
     this.conversionCallbacks();
     this.setEnd(program, this.peek(0));
     return new ParseResult(program, this.nodes, this.diagnostics);
@@ -368,6 +369,31 @@ export class Parser {
       const next: string = at + 1 < this.tokens.length ? this.tokens[at + 1].kind : ""; if (name == "Number" ? next == "." : next != ":") used = true;
     }
     return used && !this.declares(name);
+  }
+  // new Array<T>(n).fill(v) y Array(n).fill(v): una lista de n veces v.
+  filledArrays(): boolean {
+    let found: boolean = false; const count: number = this.nodes.length;
+    for (let at: number = 0; at < count; at = at + 1) if (this.nodes[at].kind == NodeKind.MemberCallExpression && this.get(at, AttributeKind.Method) == "fill") {
+      let object: number = -1; let values: number[] = []; for (const edge of this.nodes[at].edges) if (edge.role == EdgeRole.Object) object = edge.node; else if (edge.role == EdgeRole.Args) values.push(edge.node);
+      if (object < 0 || values.length != 1) continue; const made: rc<AstNode> = this.node(object); const named: string = made.get(AttributeKind.ClassName);
+      const written: boolean = made.kind == NodeKind.NewExpression && (named == "Array" || named.startsWith("Array<")); if (!written && !(made.kind == NodeKind.CallExpression && made.get(AttributeKind.Callee) == "Array")) continue;
+      let sizes: number[] = []; for (const edge of made.edges) if (edge.role == EdgeRole.Args) sizes.push(edge.node); if (sizes.length != 1) continue;
+      const element: string = named.startsWith("Array<") ? named.slice(6, named.length - 1) : made.get(AttributeKind.TypeArgument);
+      this.setKind(at, NodeKind.CallExpression); this.nodes[at].attributes = [new AstAttribute(AttributeKind.Callee, "__filled")]; if (element != "") this.attr(at, AttributeKind.TypeArgument, element);
+      this.nodes[at].edges = [new AstEdge(EdgeRole.Args, sizes[0]), new AstEdge(EdgeRole.Args, values[0])]; found = true;
+    }
+    // Array.from({ length: n }, f): el map de una lista de n; lo primero que recibe f no se usa.
+    for (let at: number = 0; at < count; at = at + 1) if (this.nodes[at].kind == NodeKind.MemberCallExpression && this.get(at, AttributeKind.Method) == "from") {
+      let object: number = -1; let values: number[] = []; for (const edge of this.nodes[at].edges) if (edge.role == EdgeRole.Object) object = edge.node; else if (edge.role == EdgeRole.Args) values.push(edge.node);
+      if (object < 0 || values.length != 2 || this.nodes[object].kind != NodeKind.IdentifierExpression || this.get(object, AttributeKind.Name) != "Array" || this.nodes[values[0]].kind != NodeKind.ObjectLiteralExpression) continue;
+      let size: number = -1; let fields: number = 0; for (const edge of this.nodes[values[0]].edges) if (edge.role == EdgeRole.Properties) { fields = fields + 1; if (this.get(edge.node, AttributeKind.Key) == "length") for (const inner of this.nodes[edge.node].edges) if (inner.role == EdgeRole.Value) size = inner.node; }
+      if (size < 0 || fields != 1) continue; const token: rc<ParserToken> = this.nodes[values[0]].start;
+      const zero: number = this.add(NodeKind.LiteralExpression, token, token); this.attr(zero, AttributeKind.LiteralType, "number"); this.attr(zero, AttributeKind.Raw, "0"); this.attr(zero, AttributeKind.Value, "0");
+      const list: number = this.add(NodeKind.CallExpression, token, this.nodes[values[0]].end); this.attr(list, AttributeKind.Callee, "__filled"); this.edge(list, EdgeRole.Args, size); this.edge(list, EdgeRole.Args, zero);
+      let edges: AstEdge[] = [new AstEdge(EdgeRole.Object, list), new AstEdge(EdgeRole.Args, values[1])]; this.nodes[at].edges = edges;
+      let kept: AstAttribute[] = []; for (const own of this.nodes[at].attributes) kept.push(own.name == AttributeKind.Method ? new AstAttribute(AttributeKind.Method, "map") : own); this.nodes[at].attributes = kept; found = true;
+    }
+    return found;
   }
   implicitImport(program: number, name: string, source: string, imported: string = "default"): void {
     const start: rc<ParserToken> = this.node(program).start; const load: number = this.add(NodeKind.ImportDeclaration, start, start); this.attr(load, AttributeKind.Source, source); this.attr(load, AttributeKind.Form, "implicit");
@@ -474,7 +500,8 @@ export class Parser {
       const keyword: rc<ParserToken> = this.previous(); this.expect("("); const condition: number = this.expression(); this.expect(")");
       const body: number = this.statement(false); result = this.add(NodeKind.WhileStatement, keyword, this.node(body).end);
       this.edge(result, EdgeRole.Condition, condition); this.edge(result, EdgeRole.Body, body);
-    } else if (this.accept("for")) result = this.forStatement(this.previous());
+    } else if (this.check("identifier") && this.peek(0).lexeme == "do" && this.doAhead()) result = this.doStatement(this.take());
+    else if (this.accept("for")) result = this.forStatement(this.previous());
     else if (this.accept("{")) result = this.block(this.previous());
     else if (this.check("return") || this.check("break") || this.check("continue") || this.check("delete")) {
       const keyword: rc<ParserToken> = this.take();
@@ -1305,6 +1332,8 @@ export class Parser {
         // `async metodo()`: `async` solo es modificador si le sigue el nombre del método.
         let isAsync: boolean = false;
         if (this.check("async") && (this.peek(1).kind == "identifier" || this.peek(1).kind == "*")) { this.take(); isAsync = true; }
+        // get valor(): T { … } y set valor(v: T) { … }: métodos que se llaman "get valor" y "set valor".
+        let accessor: string = ""; if (!isAsync && this.check("identifier") && ["get","set"].includes(this.peek(0).lexeme) && this.peek(1).kind == "identifier") accessor = this.take().lexeme + " ";
         const generator: boolean = this.accept("*"); // *walk() { … }: el método es un generador
         // #200: un operador se declara como método con el nombre entre comillas ("+"(o: T): T).
         const quoted: boolean = this.check("string");
@@ -1312,7 +1341,8 @@ export class Parser {
         if (quoted && !operatorMethodNames().includes(member.lexeme)) this.reportAt(member, "'" + member.lexeme + "' no es un operador que se pueda definir; se admiten: " + operatorMethodNames().join(" "));
         if (quoted && !(this.check("(") || this.check("<"))) this.reportAt(member, "Un operador se define como método: \"" + member.lexeme + "\"(...): T { ... }");
         if (quoted && isStatic) this.reportAt(member, "Un operador no puede ser static: se busca en la clase del operando izquierdo");
-        const item: number = this.add(NodeKind.ClassField, member, member); this.attr(item, AttributeKind.Name, member.lexeme);
+        const item: number = this.add(NodeKind.ClassField, member, member); this.attr(item, AttributeKind.Name, accessor + member.lexeme);
+        if (accessor != "" && !this.check("(")) this.reportAt(member, "'" + accessor.trim() + " " + member.lexeme + "' necesita paréntesis: " + accessor + member.lexeme + "() { … }");
         this.prependDecorators(item, memberDecorators);
         if (access != "") this.attr(item, AttributeKind.Access, access);
         if (isStatic) this.attr(item, AttributeKind.IsStatic, "true");
@@ -1576,6 +1606,22 @@ export class Parser {
     if (key != "string" && key != "number") this.report("La clave de una index signature tiene que ser string o number");
     this.expect(":"); return this.dictionary(key,this.typeName());
   }
+  // `do` no es una palabra reservada del lexer: do { … } o do sentencia; while (…).
+  doAhead(): boolean { const next: string = this.peek(1).kind; return next == "{" || (next == "identifier" && this.peek(1).line == this.peek(0).line) || ["if","for","while","return","break","continue"].includes(next); }
+  // do C while (c) es for (let primera = true; primera || c; primera = false) C: un continue también comprueba c.
+  doStatement(keyword: rc<ParserToken>): number {
+    const result: number = this.add(NodeKind.ForStatement, keyword, keyword); const name: string = "__do" + numberToString(result);
+    const body: number = this.statement(false); this.skipNewlines();
+    const until: rc<ParserToken> = this.peek(0); if (!this.accept("while")) { this.report("Falta while después de do { … }"); return result; }
+    this.expect("("); const condition: number = this.expression(); const close: rc<ParserToken> = this.peek(0); this.expect(")"); if (this.check(";")) this.take();
+    const first: number = this.add(NodeKind.VariableDeclaration, keyword, keyword); this.attr(first, AttributeKind.Name, name); this.attr(first, AttributeKind.Mutable, "true"); this.edge(first, EdgeRole.Initializer, this.truthLiteral("true", keyword));
+    this.edge(result, EdgeRole.Initializer, first);
+    const either: number = this.add(NodeKind.BinaryExpression, until, close); this.attr(either, AttributeKind.Operator, "||"); this.edge(either, EdgeRole.Left, this.hiddenName(name, until)); this.edge(either, EdgeRole.Right, condition); this.edge(result, EdgeRole.Condition, either);
+    const next: number = this.add(NodeKind.AssignmentExpression, until, until); this.edge(next, EdgeRole.Target, this.hiddenName(name, until)); this.edge(next, EdgeRole.Value, this.truthLiteral("false", until)); this.edge(result, EdgeRole.Increment, next);
+    this.edge(result, EdgeRole.Body, body); this.setEnd(result, close); return result;
+  }
+  hiddenName(name: string, at: rc<ParserToken>): number { const made: number = this.add(NodeKind.IdentifierExpression, at, at); this.attr(made, AttributeKind.Name, name); return made; }
+  truthLiteral(value: string, at: rc<ParserToken>): number { const made: number = this.add(NodeKind.LiteralExpression, at, at); this.attr(made, AttributeKind.LiteralType, "boolean"); this.attr(made, AttributeKind.Value, value); this.attr(made, AttributeKind.Raw, value); return made; }
   forStatement(keyword: rc<ParserToken>): number {
     const awaited: boolean = this.accept("await"); this.expect("(");
     const result: number = this.add(NodeKind.ForStatement, keyword, keyword);
