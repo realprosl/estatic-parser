@@ -484,7 +484,13 @@ export class Parser {
       else if (keyword.kind == "delete") kind = NodeKind.DeleteStatement;
       result = this.add(kind, keyword, keyword);
       if (keyword.kind == "delete") {
-        const target: number = this.expression(); this.edge(result, EdgeRole.Target, target);
+        let target: number = this.expression();
+        // delete x.k es delete x["k"].
+        if (this.node(target).kind == NodeKind.MemberExpression && this.get(target, AttributeKind.Optional) != "true") {
+          const field: number = target; const token: rc<ParserToken> = this.node(field).start; const key: number = this.add(NodeKind.LiteralExpression, token, token); this.attr(key, AttributeKind.LiteralType, "string"); this.attr(key, AttributeKind.Value, this.get(field, AttributeKind.Member)); this.attr(key, AttributeKind.Raw, "\"" + this.get(field, AttributeKind.Member) + "\"");
+          target = this.add(NodeKind.IndexExpression, token, this.node(field).end); for (const edge of this.node(field).edges) if (edge.role == EdgeRole.Object) this.edge(target, EdgeRole.Object, edge.node); this.edge(target, EdgeRole.Index, key);
+        }
+        this.edge(result, EdgeRole.Target, target);
         if (this.node(target).kind != NodeKind.IndexExpression) this.report("delete requiere un acceso por índice");
       } else if (keyword.kind == "return" && !this.check(";") && !this.check("newline") && !this.check("}") && !this.check("eof")) {
         this.valueReturns = this.valueReturns + 1;
@@ -1094,7 +1100,7 @@ export class Parser {
       if (access != "") this.attr(param, AttributeKind.Access, access);
       if (isReadonly) this.attr(param, AttributeKind.Readonly, "true");
       if (property && properties) this.attr(param, AttributeKind.ParameterProperty, "true");
-      if (!arrow) { this.attr(param, AttributeKind.Variadic, variadic ? "true" : "false"); this.attr(param, AttributeKind.Optional, optional ? "true" : "false"); }
+      if (!arrow) { this.attr(param, AttributeKind.Variadic, variadic ? "true" : "false"); this.attr(param, AttributeKind.Optional, optional ? "true" : "false"); } else if (variadic) this.attr(param, AttributeKind.Variadic, "true");
       if (this.accept("=")) {
         if (this.check(",") || this.check(")") || this.check("eof")) {
           this.report("Se esperaba un valor por defecto del parámetro");
@@ -1552,12 +1558,23 @@ export class Parser {
     let at: number = 0; if (this.peek(0).kind == "readonly") at = 1;
     return this.peek(at).kind == "[" && this.peek(at + 1).kind == "identifier" && this.peek(at + 2).kind == ":";
   }
+  // Un diccionario de valores any o unknown no es un Map: puede ser cualquier objeto (docs/any.md).
+  dictionary(key: string, value: string): string {
+    for (const word of ["any","unknown","object"]) {
+      let at: number = value.indexOf(word,0);
+      while (at >= 0) {
+        const before: number = at > 0 ? value.charCodeAt(at-1) : 32; const after: number = at+word.length < value.length ? value.charCodeAt(at+word.length) : 32;
+        if (!parserWordCode(before) && !parserWordCode(after) && value.indexOf("$lit:",0) < 0) return "$dict<" + value + ">"; at = value.indexOf(word,at+1);
+      }
+    }
+    return "Map<" + key + "," + value + ">";
+  }
   // [clave: string | number]: T → Map<clave, T> (lo mismo que Record<clave, T>).
   indexSignature(): string {
     if (this.accept("readonly")) this.report("Una index signature readonly todavía no está soportada");
     this.expect("["); this.expect("identifier"); this.expect(":"); const key: string = this.typeName(); this.expect("]");
     if (key != "string" && key != "number") this.report("La clave de una index signature tiene que ser string o number");
-    this.expect(":"); return "Map<" + key + "," + this.typeName() + ">";
+    this.expect(":"); return this.dictionary(key,this.typeName());
   }
   forStatement(keyword: rc<ParserToken>): number {
     const awaited: boolean = this.accept("await"); this.expect("(");
@@ -1769,7 +1786,7 @@ export class Parser {
       else if ((result == "Partial" || result == "Required" || result == "Readonly") && args.length == 1) { let none: string[] = []; result = this.derivedType(result, args[0], none, this.previous()); }
       // Record<"a" | "b", V> es un struct con esos campos; Record<K, V> con K abierto, un Map ordenado.
       else if (result == "Record" && args.length == 2 && args[0].startsWith("$lit:string=")) result = this.derivedType("Record", args[1], this.literalKeys(args[0]), this.previous());
-      else if (result == "Record" && args.length == 2) result = "Map<" + args[0] + "," + args[1] + ">";
+      else if (result == "Record" && args.length == 2) result = this.dictionary(args[0],args[1]);
       // #238: ReadonlyArray/ReadonlyMap/ReadonlySet son el readonly<…> de la colección.
       else if (result == "ReadonlyArray" && args.length == 1) result = "readonly<" + args[0] + "[]>";
       else if (result == "ReadonlyMap" && args.length == 2) result = "readonly<Map<" + args[0] + "," + args[1] + ">>";
@@ -2262,6 +2279,11 @@ export class Parser {
           const spread: number = this.add(NodeKind.SpreadElement, dots, this.node(child).end); this.edge(spread, EdgeRole.Expression, child); this.edge(result, EdgeRole.Properties, spread);
           spreads = spreads + 1; this.skipNewlines(); if (!this.accept(",")) break; this.skipNewlines(); continue;
         }
+        // { [clave]: v }: solo en un objeto dinámico (docs/any.md).
+        if (this.check("[")) {
+          const open: rc<ParserToken> = this.take(); const computed: number = this.expression(); this.skipNewlines(); this.expect("]"); this.expect(":"); this.skipNewlines(); const item: number = this.expression(); const entry: number = this.add(NodeKind.ObjectProperty, open, this.node(item).end);
+          this.attr(entry, AttributeKind.Key, ""); this.edge(entry, EdgeRole.Index, computed); this.edge(entry, EdgeRole.Value, item); this.edge(result, EdgeRole.Properties, entry); spreads = spreads + 1; this.skipNewlines(); if (!this.accept(",")) break; this.skipNewlines(); continue;
+        }
         // { "X-Clave": v }: una clave entre comillas (sin forma abreviada).
         const quoted: boolean = this.check("string");
         const key: rc<ParserToken> = quoted ? this.take() : this.fieldName(); let value: number = -1;
@@ -2364,3 +2386,4 @@ export function containsWord(text: string, word: string): boolean {
 }
 function wordCode(code: number): boolean { return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36; }
 function simpleTypeName(text: string): boolean { if (text.length == 0) return false; for (let at: number = 0; at < text.length; at = at + 1) if (!wordCode(text.charCodeAt(at)) || text.charCodeAt(at) == 36) return false; return true; }
+function parserWordCode(code: number): boolean { return (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) || code == 95 || code == 36; }
