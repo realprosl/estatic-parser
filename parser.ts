@@ -439,6 +439,7 @@ export class Parser {
     if (this.check("let") || this.check("const") || (this.check("using") && (this.softName(1) || this.peek(1).kind == "[" || this.peek(1).kind == "{"))) result = this.variable(true);
     else if (this.check("function") || (this.check("async") && this.peek(1).kind == "function")) result = this.functionDeclaration(false);
     else if (this.accept("class")) result = this.classDeclaration(this.previous(), false);
+    else if (this.abstractClass()) { this.take(); result = this.classDeclaration(this.take(), false); this.attr(result, AttributeKind.Abstract, "true"); }
     else if (this.accept("interface")) result = this.interfaceDeclaration(this.previous());
     else if (this.accept("enum")) result = this.enumDeclaration(this.previous());
     else if (this.check("union") && (this.peek(1).kind == "identifier" || this.peek(1).kind == "<") && this.accept("union")) result = this.unionDeclaration(this.previous());
@@ -672,6 +673,7 @@ export class Parser {
     let declaration: number = -1;
     if (this.check("function") || (this.check("async") && this.peek(1).kind == "function")) declaration = this.functionDeclaration(true);
     else if (this.accept("class")) declaration = this.classDeclaration(this.previous(), true);
+    else if (this.abstractClass()) { this.take(); declaration = this.classDeclaration(this.take(), true); this.attr(declaration, AttributeKind.Abstract, "true"); }
     else if (this.check("let") || this.check("const")) declaration = this.variable(true);
     else { declaration = this.expression(); this.terminator(); }
     this.edge(result, EdgeRole.Declaration, declaration); this.setEnd(result, this.node(declaration).end); return result;
@@ -1268,6 +1270,9 @@ export class Parser {
     this.valueReturns = outerReturns;
     this.edge(result, EdgeRole.Body, body); this.setEnd(result, this.node(body).end); return result;
   }
+  // abstract class X (#535): `abstract` no es palabra reservada.
+  abstractClass(): boolean { return this.check("identifier") && this.peek(0).lexeme == "abstract" && this.peek(1).kind == "class"; }
+  abstractMember(): boolean { return this.check("identifier") && this.peek(0).lexeme == "abstract" && ["identifier","readonly","async","string","protected","public"].includes(this.peek(1).kind); }
   classDeclaration(keyword: rc<ParserToken>, allowAnonymous: boolean): number {
     const decorators: number[] = this.decorators();
     const anonymous: boolean = allowAnonymous && (this.check("{") || this.check("<"));
@@ -1281,13 +1286,15 @@ export class Parser {
         const before: number = this.current;
         const memberDecorators: number[] = this.decorators();
         if (this.check("}") || this.check("eof")) { this.report("El decorador necesita un miembro de clase"); break; }
-        let access: string = "";
+        let access: string = ""; let isAbstract: boolean = false; let isOverride: boolean = false; if (this.abstractMember()) { this.take(); isAbstract = true; }
         if (this.check("public") || this.check("private") || this.check("protected")) access = this.take().lexeme;
+        if (this.abstractMember()) { this.take(); isAbstract = true; }
         let isReadonly: boolean = this.accept("readonly"); const isStatic: boolean = this.accept("static");
         // override solo dice que se sabe que se está cambiando algo heredado: hace falta heredar.
         if (this.check("identifier") && this.peek(0).lexeme == "override" && ["identifier","readonly","async"].includes(this.peek(1).kind)) {
-          const word: rc<ParserToken> = this.take(); if (this.get(result, AttributeKind.Extends) == "") this.reportAt(word, "'override' necesita una clase con extends");
+          const word: rc<ParserToken> = this.take(); if (this.get(result, AttributeKind.Extends) == "") this.reportAt(word, "'override' necesita una clase con extends"); isOverride = true;
         }
+        if (this.abstractMember()) { this.take(); isAbstract = true; }
         if (!isReadonly) isReadonly = this.accept("readonly");
         // `async metodo()`: `async` solo es modificador si le sigue el nombre del método.
         let isAsync: boolean = false;
@@ -1304,11 +1311,17 @@ export class Parser {
         if (access != "") this.attr(item, AttributeKind.Access, access);
         if (isStatic) this.attr(item, AttributeKind.IsStatic, "true");
         if (isReadonly) this.attr(item, AttributeKind.Readonly, "true");
+        if (isAbstract) this.attr(item, AttributeKind.Abstract, "true"); if (isOverride) this.attr(item, AttributeKind.Override, "true");
         if (this.check("(") || this.check("<")) {
           this.setKind(item, NodeKind.ClassMethod); if (isAsync) this.attr(item, AttributeKind.Async, "true"); if (generator) this.attr(item, AttributeKind.Generator, "true"); this.typeParameters(item, false); this.parametersInto(item, false, member.lexeme == "constructor" && !isStatic);
           const isConstructor: boolean = member.lexeme == "constructor"; if (generator && (isConstructor || quoted)) this.reportAt(member, "'" + member.lexeme + "' no puede ser un generador");
           let annotation: string = ""; if (this.accept(":")) annotation = this.typeName();
           const at: rc<ParserToken> = this.peek(0);
+          if (isAbstract) {
+            // abstract area(): number; lo escribe cada clase hija.
+            if (annotation == "") { this.reportAt(at, "E1002: El método abstracto '" + member.lexeme + "' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"); annotation = "<error>"; }
+            if (this.check("{")) this.reportAt(at, "E4507: Un método abstract no lleva cuerpo: lo escribe cada clase hija"); this.attr(item, AttributeKind.ReturnType, annotation); if (this.check("{")) { this.block(this.expect("{")); this.setEnd(item, this.previous()); } else this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Methods, item); continue;
+          }
           const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.ReturnType, annotation);
           const outerReturns: number = this.valueReturns; this.valueReturns = 0;
           const outerGenerator: boolean = this.generatorBody; this.generatorBody = generator; const outerAsync: boolean = this.asyncBody; this.asyncBody = isAsync && !generator;
