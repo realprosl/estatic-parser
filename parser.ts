@@ -1316,7 +1316,7 @@ export class Parser {
           if (isAbstract) {
             // abstract area(): number; lo escribe cada clase hija.
             if (annotation == "") { this.reportAt(at, "E1002: El método abstracto '" + member.lexeme + "' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"); annotation = "<error>"; }
-            if (this.check("{")) this.reportAt(at, "E4507: Un método abstract no lleva cuerpo: lo escribe cada clase hija"); this.attr(item, AttributeKind.ReturnType, annotation); this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Methods, item); continue;
+            if (this.check("{")) this.reportAt(at, "E4507: Un método abstract no lleva cuerpo: lo escribe cada clase hija"); this.attr(item, AttributeKind.ReturnType, annotation); if (this.check("{")) { this.block(this.expect("{")); this.setEnd(item, this.previous()); } else this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Methods, item); continue;
           }
           const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.ReturnType, annotation);
           const outerReturns: number = this.valueReturns; this.valueReturns = 0;
