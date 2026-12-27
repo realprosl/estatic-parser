@@ -498,7 +498,7 @@ export class Parser {
       this.report("case/default requiere un switch"); result = this.add(NodeKind.ErrorNode, start, this.take());
     } else {
       const value: number = this.expression();
-      result = this.add(NodeKind.ExpressionStatement, this.node(value).start, this.terminator()); this.edge(result, EdgeRole.Expression, value);
+      result = this.add(NodeKind.ExpressionStatement, this.node(value).start, this.terminator()); this.edge(result, EdgeRole.Expression, this.statementValue(value));
       if (exported || decorators.length > 0) this.report("El modificador necesita una declaración compatible");
     }
     const declarationKind: NodeKind = this.node(result).kind;
@@ -1879,6 +1879,12 @@ export class Parser {
     for (const edge of item.edges) { const part: number = this.copyTarget(edge.node); if (part < 0) return -1; this.edge(made, edge.role, part); }
     return made;
   }
+  // x ??= y; como sentencia es solo la asignación.
+  statementValue(value: number): number {
+    if (this.node(value).kind != NodeKind.UnaryExpression || this.get(value, AttributeKind.Form) != "assigned") return value;
+    for (const edge of this.node(value).edges) if (edge.role == EdgeRole.Operand) return edge.node;
+    return value;
+  }
   assignment(): number {
     const left: number = this.binary(1); let op: rc<ParserToken> = this.peek(0);
     const operators: string[] = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", "??=", "||=", "&&="];
@@ -1895,7 +1901,10 @@ export class Parser {
     if (op.kind == "??=" || op.kind == "||=" || op.kind == "&&=") {
       const read: number = this.copyTarget(left); if (read < 0) { this.report("A la izquierda de '" + op.kind + "' no puede haber una llamada ni ++: guarda antes esa parte en una constante"); return left; }
       const either: number = this.add(NodeKind.BinaryExpression, this.node(left).start, this.node(right).end); this.attr(either, AttributeKind.Operator, op.kind.slice(0, 2)); this.attr(either, AttributeKind.Form, "assigned"); this.edge(either, EdgeRole.Left, read); this.edge(either, EdgeRole.Right, right);
-      const stored: number = this.add(NodeKind.AssignmentExpression, this.node(left).start, this.node(right).end); this.edge(stored, EdgeRole.Target, left); this.edge(stored, EdgeRole.Value, either); return stored;
+      const stored: number = this.add(NodeKind.AssignmentExpression, this.node(left).start, this.node(right).end); this.edge(stored, EdgeRole.Target, left); this.edge(stored, EdgeRole.Value, either);
+      // Como expresión vale lo guardado, sin undefined: (r[k] ??= []).push(x).
+      if (op.kind == "&&=") return stored;
+      const kept: number = this.add(NodeKind.UnaryExpression, this.node(left).start, this.node(right).end); this.attr(kept, AttributeKind.Operator, "value!"); this.attr(kept, AttributeKind.Form, "assigned"); this.edge(kept, EdgeRole.Operand, stored); return kept;
     }
     const result: number = this.add(op.kind == "=" ? NodeKind.AssignmentExpression : NodeKind.CompoundAssignmentExpression, this.node(left).start, this.node(right).end);
     if (op.kind != "=") this.attr(result, AttributeKind.Operator, op.lexeme);
