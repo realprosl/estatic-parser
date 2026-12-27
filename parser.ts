@@ -1315,7 +1315,7 @@ export class Parser {
     if (patterns.length == 0) return body;
     let block: number = body;
     if (this.node(body).kind != NodeKind.BlockStatement) {
-      block = this.add(NodeKind.BlockStatement, this.node(body).start, this.node(body).end);
+      block = this.add(NodeKind.BlockStatement, this.node(body).start, this.node(body).end); this.attr(block, AttributeKind.Form, "expression");
       const result: number = this.add(NodeKind.ReturnStatement, this.node(body).start, this.node(body).end); this.edge(result, EdgeRole.Value, body);
       for (const edge of this.node(owner).edges) if (edge.role == EdgeRole.Operand) this.edge(result, EdgeRole.Operand, edge.node);
       this.edge(block, EdgeRole.Statements, result);
