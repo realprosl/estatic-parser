@@ -1463,12 +1463,12 @@ export class Parser {
           // campo?: T es campo: T | undefined, que empieza en undefined.
           if (this.check("!") && this.peek(1).kind == ":") { this.take(); this.attr(item, AttributeKind.Form, "definite"); } // campo!: T: se le da valor antes de usarlo
           const optional: boolean = this.accept("?"); if (optional) this.attr(item, AttributeKind.Optional, "true"); const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.Type, "");
-          let written: string = ""; if (optional || this.check(":") || !this.check("=")) { this.expect(":"); written = this.typeName(); if (optional) written = (written.includes("=>") ? "(" + written + ")" : written) + " | undefined"; }
+          let written: string = ""; if (optional || this.check(":") || !this.check("=")) { this.expect(":"); written = this.typeName(); if (optional || this.get(item, AttributeKind.Form) == "definite") written = (written.includes("=>") ? "(" + written + ")" : written) + " | undefined"; }
           if (this.accept("=")) {
             const value: number = this.expression(); this.edge(item, EdgeRole.DefaultValue, value);
             // name = "MiError", items = new Set<string>(): el tipo se ve en el propio valor.
             if (written == "") { written = this.valueFieldType(value); if (written == "") this.reportAt(member, "El campo '" + member.lexeme + "' necesita tipo: su valor no dice de qué es\nayuda: escribe " + member.lexeme + ": Tipo = …" + this.emptyValueHint(value)); }
-          } else if (optional) { const none: number = this.add(NodeKind.IdentifierExpression, member, member); this.attr(none, AttributeKind.Name, "undefined"); this.edge(item, EdgeRole.DefaultValue, none); }
+          } else if (optional || this.get(item, AttributeKind.Form) == "definite") { const none: number = this.add(NodeKind.IdentifierExpression, member, member); this.attr(none, AttributeKind.Name, "undefined"); this.edge(item, EdgeRole.DefaultValue, none); }
           this.nodes[item].attributes[slot] = new AstAttribute(AttributeKind.Type, written);
           this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Fields, item);
         }
