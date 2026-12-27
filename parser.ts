@@ -20,6 +20,10 @@ export function escapeLiteralValue(value: string): string {
 // E1002; queda vacío y el checker lo infiere de sus return.
 let inferReturnTypes: boolean = false;
 export function setInferReturnTypes(value: boolean): void { inferReturnTypes = value; }
+// --infer-returns: una función con cuerpo y sin `: Tipo` se queda sin tipo escrito y lo deduce
+// el checker. El cargador lo pone para cada fichero, según el modo de su proyecto o librería.
+let deduceReturnTypes: boolean = false;
+export function setDeduceReturnTypes(value: boolean): void { deduceReturnTypes = value; }
 
 export class ParserToken {
   kind: string; lexeme: string;
@@ -120,6 +124,8 @@ export class Parser {
   mappedKey: string;
   // #240: dentro del cuerpo de un function* (yield es un operador).
   generatorBody: boolean;
+  // Dentro del cuerpo de una función async (que no es un generador).
+  asyncBody: boolean;
   // `return valor` vistos en la función en curso (#494).
   valueReturns: number;
   jsonAt: number;
@@ -127,7 +133,7 @@ export class Parser {
   jsonClasses: string[]; jsonParsers: string[];
   constructor(tokens: rc<ParserToken>[]) {
     this.tokens = tokens; this.current = 0; this.nodes = []; this.diagnostics = [];
-    this.nesting = 0; this.exhausted = false; this.constMemory = false; this.objectTypes = []; this.dynamicSources = []; this.importedSources = []; this.readonlyFields = []; this.genericNames = []; this.genericConstraints = []; this.argumentOwners = []; this.objectTypeNames = []; this.patternOwners = []; this.patternDeclarations = []; this.extraOwners = []; this.extraNodes = []; this.extraBefore = []; this.restOwners = []; this.restNames = []; this.restIndexes = []; this.typeOperand = false; this.aliasParams = []; this.inferCollecting = false; this.inferNames = []; this.inferVisible = []; this.mappedKey = ""; this.generatorBody = false; this.valueReturns = 0; this.scopeNames = []; this.scopeTypes = []; this.pendingNames = []; this.pendingTypes = []; this.jsonAt = 0; this.jsonClasses = []; this.jsonParsers = [];
+    this.asyncBody = false; this.nesting = 0; this.exhausted = false; this.constMemory = false; this.objectTypes = []; this.dynamicSources = []; this.importedSources = []; this.readonlyFields = []; this.genericNames = []; this.genericConstraints = []; this.argumentOwners = []; this.objectTypeNames = []; this.patternOwners = []; this.patternDeclarations = []; this.extraOwners = []; this.extraNodes = []; this.extraBefore = []; this.restOwners = []; this.restNames = []; this.restIndexes = []; this.typeOperand = false; this.aliasParams = []; this.inferCollecting = false; this.inferNames = []; this.inferVisible = []; this.mappedKey = ""; this.generatorBody = false; this.valueReturns = 0; this.scopeNames = []; this.scopeTypes = []; this.pendingNames = []; this.pendingTypes = []; this.jsonAt = 0; this.jsonClasses = []; this.jsonParsers = [];
     if (tokens.length == 0) {
       this.tokens.push(new ParserToken("eof", "", 0, 1, 1, 0, 1, 1));
       this.report("La entrada de tokens necesita un eof final");
@@ -194,10 +200,11 @@ export class Parser {
   // #494: sin `: Tipo`, una función o un método con cuerpo que no tiene ningún
   // `return valor` devuelve void (Promise<void> si es async). En el resto de
   // casos (devuelve algo, generador, firma sin cuerpo o decorada) se exige.
-  inferredReturn(annotation: string, at: rc<ParserToken>, subject: string, isAsync: boolean, allowed: boolean): string {
+  inferredReturn(annotation: string, at: rc<ParserToken>, subject: string, isAsync: boolean, allowed: boolean, body: boolean): string {
     if (annotation != "") return annotation;
     if (inferReturnTypes) return "";
     if (allowed && this.valueReturns == 0) return isAsync ? "Promise<void>" : "void";
+    if (deduceReturnTypes && body) return "";
     this.reportAt(at, this.missingReturnType(subject)); return "<error>";
   }
   missingReturnType(subject: string): string {
@@ -337,8 +344,60 @@ export class Parser {
       loaded.push(source.lexeme); const load: number = this.add(NodeKind.ImportDeclaration, source, source);
       this.attr(load, AttributeKind.Source, source.lexeme); this.attr(load, AttributeKind.Form, "dynamicLoad"); this.edge(program, EdgeRole.Statements, load);
     }
+    if (this.usesGlobal("RegExp")) this.implicitImport(program, "RegExp", "estatic:regexp"); if (this.usesGlobal("Number")) this.implicitImport(program, "Number", "estatic:number");
+    for (const name of ["parseInt", "parseFloat", "isNaN", "isFinite", "NaN", "Infinity"]) if (this.usesGlobal(name)) this.implicitImport(program, name, "estatic:number", name);
+    this.conversionCallbacks();
     this.setEnd(program, this.peek(0));
     return new ParseResult(program, this.nodes, this.diagnostics);
+  }
+  // ¿Declara o importa este fichero algo con ese nombre?
+  declares(name: string): boolean {
+    for (const item of this.nodes) {
+      if (item.get(AttributeKind.Local) == name) return true;
+      if (item.get(AttributeKind.Name) == name && ![NodeKind.IdentifierExpression, NodeKind.GenericIdentifierExpression, NodeKind.ClassField, NodeKind.ClassMethod, NodeKind.InterfaceField, NodeKind.InterfaceMethod, NodeKind.NamedArgumentExpression].includes(item.kind)) return true;
+    }
+    return false;
+  }
+  // RegExp (y /literales/) y Number.isInteger(…) son globales en JavaScript: el módulo del runtime que
+  // los trae se importa solo si el fichero los usa y no los declara. Number(x) no lo necesita.
+  usesGlobal(name: string): boolean {
+    let used: boolean = false;
+    for (let at: number = 0; at < this.tokens.length && !used; at = at + 1) {
+      if (this.tokens[at].kind == "regex") { if (name == "RegExp") used = true; continue; }
+      if (this.tokens[at].kind != "identifier" || this.tokens[at].lexeme != name || (at > 0 && (this.tokens[at - 1].kind == "." || this.tokens[at - 1].kind == "?."))) continue;
+      const next: string = at + 1 < this.tokens.length ? this.tokens[at + 1].kind : ""; if (name == "Number" ? next == "." : next != ":") used = true;
+    }
+    return used && !this.declares(name);
+  }
+  implicitImport(program: number, name: string, source: string, imported: string = "default"): void {
+    const start: rc<ParserToken> = this.node(program).start; const load: number = this.add(NodeKind.ImportDeclaration, start, start); this.attr(load, AttributeKind.Source, source); this.attr(load, AttributeKind.Form, "implicit");
+    const item: number = this.add(NodeKind.ImportSpecifier, start, start); this.attr(item, AttributeKind.Imported, imported); this.attr(item, AttributeKind.Local, name); this.attr(item, AttributeKind.Form, imported == "default" ? "default" : "named");
+    this.edge(load, EdgeRole.Specifiers, item); this.edge(program, EdgeRole.Statements, load);
+  }
+  // xs.map(Number), xs.filter(Boolean): el nombre suelto es la flecha (v) => Number(v).
+  conversionCallbacks(): void {
+    const methods: string[] = ["map","filter","some","every","find","findIndex","findLast","findLastIndex","from"]; const count: number = this.nodes.length;
+    for (const name of ["Number","String","Boolean"]) {
+      let found: number[] = []; let tested: boolean[] = [];
+      for (let at: number = 0; at < count; at = at + 1) if (this.nodes[at].kind == NodeKind.MemberCallExpression && methods.includes(this.get(at, AttributeKind.Method)))
+        for (const edge of this.nodes[at].edges) if (edge.role == EdgeRole.Args && this.nodes[edge.node].kind == NodeKind.IdentifierExpression && this.get(edge.node, AttributeKind.Name) == name) { found.push(edge.node); tested.push(!["map","from"].includes(this.get(at, AttributeKind.Method)) && name != "Boolean"); }
+      if (found.length == 0 || (this.declares(name) && !this.importsNumber(name))) continue;
+      for (let index: number = 0; index < found.length; index = index + 1) {
+        const at: number = found[index]; const token: rc<ParserToken> = this.nodes[at].start; const local: string = "__value" + numberToString(at);
+        const value: number = this.add(NodeKind.IdentifierExpression, token, token); this.attr(value, AttributeKind.Name, local);
+        let call: number = this.add(NodeKind.CallExpression, token, token); this.attr(call, AttributeKind.Callee, name); this.edge(call, EdgeRole.Args, value);
+        // filter(Number) se queda con los que no son falsos.
+        if (tested[index]) { const truthy: number = this.add(NodeKind.CallExpression, token, token); this.attr(truthy, AttributeKind.Callee, "Boolean"); this.edge(truthy, EdgeRole.Args, call); call = truthy; }
+        const param: number = this.add(NodeKind.Parameter, token, token); this.attr(param, AttributeKind.Name, local); this.attr(param, AttributeKind.Type, "");
+        let arrow: rc<AstNode> = new AstNode(NodeKind.ArrowFunctionExpression, token, token); arrow.attributes.push(new AstAttribute(AttributeKind.IsAsync, "false"));
+        arrow.edges.push(new AstEdge(EdgeRole.Params, param)); arrow.edges.push(new AstEdge(EdgeRole.Body, call)); this.nodes[at] = arrow;
+      }
+    }
+  }
+  // import Number from "estatic:number": sigue siendo el Number de JavaScript.
+  importsNumber(name: string): boolean {
+    for (const item of this.nodes) if (item.kind == NodeKind.ImportDeclaration && item.get(AttributeKind.Source) == "estatic:number") for (const edge of item.edges) if (this.get(edge.node, AttributeKind.Local) == name && this.get(edge.node, AttributeKind.Imported) == "default") return true;
+    return false;
   }
   headerAhead(): boolean {
     return this.check("@") && this.peek(1).kind == "identifier" && (this.peek(1).lexeme == "include" || this.peek(1).lexeme == "link");
@@ -380,6 +439,7 @@ export class Parser {
     if (this.check("let") || this.check("const") || (this.check("using") && (this.softName(1) || this.peek(1).kind == "[" || this.peek(1).kind == "{"))) result = this.variable(true);
     else if (this.check("function") || (this.check("async") && this.peek(1).kind == "function")) result = this.functionDeclaration(false);
     else if (this.accept("class")) result = this.classDeclaration(this.previous(), false);
+    else if (this.abstractClass()) { this.take(); result = this.classDeclaration(this.take(), false); this.attr(result, AttributeKind.Abstract, "true"); }
     else if (this.accept("interface")) result = this.interfaceDeclaration(this.previous());
     else if (this.accept("enum")) result = this.enumDeclaration(this.previous());
     else if (this.check("union") && (this.peek(1).kind == "identifier" || this.peek(1).kind == "<") && this.accept("union")) result = this.unionDeclaration(this.previous());
@@ -428,7 +488,7 @@ export class Parser {
         if (this.node(target).kind != NodeKind.IndexExpression) this.report("delete requiere un acceso por índice");
       } else if (keyword.kind == "return" && !this.check(";") && !this.check("newline") && !this.check("}") && !this.check("eof")) {
         this.valueReturns = this.valueReturns + 1;
-        this.edge(result, EdgeRole.Value, this.expression());
+        const value: number = this.expression(); this.edge(result, EdgeRole.Value, value); this.spareAwait(result, value);
       }
       this.setEnd(result, this.terminator());
     } else if (this.check("identifier") && this.peek(0).lexeme == "throw" && !["=",".","newline",";","}","eof"].includes(this.peek(1).kind)) {
@@ -439,7 +499,7 @@ export class Parser {
       this.report("case/default requiere un switch"); result = this.add(NodeKind.ErrorNode, start, this.take());
     } else {
       const value: number = this.expression();
-      result = this.add(NodeKind.ExpressionStatement, this.node(value).start, this.terminator()); this.edge(result, EdgeRole.Expression, value);
+      result = this.add(NodeKind.ExpressionStatement, this.node(value).start, this.terminator()); this.edge(result, EdgeRole.Expression, this.statementValue(value));
       if (exported || decorators.length > 0) this.report("El modificador necesita una declaración compatible");
     }
     const declarationKind: NodeKind = this.node(result).kind;
@@ -613,6 +673,7 @@ export class Parser {
     let declaration: number = -1;
     if (this.check("function") || (this.check("async") && this.peek(1).kind == "function")) declaration = this.functionDeclaration(true);
     else if (this.accept("class")) declaration = this.classDeclaration(this.previous(), true);
+    else if (this.abstractClass()) { this.take(); declaration = this.classDeclaration(this.take(), true); this.attr(declaration, AttributeKind.Abstract, "true"); }
     else if (this.check("let") || this.check("const")) declaration = this.variable(true);
     else { declaration = this.expression(); this.terminator(); }
     this.edge(result, EdgeRole.Declaration, declaration); this.setEnd(result, this.node(declaration).end); return result;
@@ -1139,6 +1200,7 @@ export class Parser {
     if (this.node(body).kind != NodeKind.BlockStatement) {
       block = this.add(NodeKind.BlockStatement, this.node(body).start, this.node(body).end);
       const result: number = this.add(NodeKind.ReturnStatement, this.node(body).start, this.node(body).end); this.edge(result, EdgeRole.Value, body);
+      for (const edge of this.node(owner).edges) if (edge.role == EdgeRole.Operand) this.edge(result, EdgeRole.Operand, edge.node);
       this.edge(block, EdgeRole.Statements, result);
     }
     let edges: AstEdge[] = [];
@@ -1198,16 +1260,19 @@ export class Parser {
     // El atributo se escribe al terminar el cuerpo, cuando se sabe si devuelve algo.
     const slot: number = this.nodes[result].attributes.length; this.attr(result, AttributeKind.ReturnType, annotation);
     const outerReturns: number = this.valueReturns; this.valueReturns = 0;
-    let body: number = -1; const outerGenerator: boolean = this.generatorBody; this.generatorBody = generator;
+    let body: number = -1; const outerGenerator: boolean = this.generatorBody; this.generatorBody = generator; const outerAsync: boolean = this.asyncBody; this.asyncBody = isAsync && !generator;
     // Sin cuerpo (`function f(x: T): R;`): una firma, de @cpp_native o de sobrecarga (#411).
     if (this.accept(";")) { body = this.add(NodeKind.BlockStatement, this.previous(), this.previous()); this.attr(body, AttributeKind.Form, "signature"); }
     else { const open: rc<ParserToken> = this.expect("{"); this.argumentOwners.push(result); body = this.withPatterns(result, this.block(open)); this.argumentOwners.pop(); }
-    this.generatorBody = outerGenerator;
-    const inferred: string = this.inferredReturn(annotation, at, anonymous ? "La función" : "La función '" + name.lexeme + "'", isAsync, !signature && !generator && decorators.length == 0);
+    this.generatorBody = outerGenerator; this.asyncBody = outerAsync;
+    const inferred: string = this.inferredReturn(annotation, at, anonymous ? "La función" : "La función '" + name.lexeme + "'", isAsync, !signature && !generator && decorators.length == 0, !signature);
     this.nodes[result].attributes[slot] = new AstAttribute(AttributeKind.ReturnType, inferred);
     this.valueReturns = outerReturns;
     this.edge(result, EdgeRole.Body, body); this.setEnd(result, this.node(body).end); return result;
   }
+  // abstract class X (#535): `abstract` no es palabra reservada.
+  abstractClass(): boolean { return this.check("identifier") && this.peek(0).lexeme == "abstract" && this.peek(1).kind == "class"; }
+  abstractMember(): boolean { return this.check("identifier") && this.peek(0).lexeme == "abstract" && ["identifier","readonly","async","string","protected","public"].includes(this.peek(1).kind); }
   classDeclaration(keyword: rc<ParserToken>, allowAnonymous: boolean): number {
     const decorators: number[] = this.decorators();
     const anonymous: boolean = allowAnonymous && (this.check("{") || this.check("<"));
@@ -1221,17 +1286,20 @@ export class Parser {
         const before: number = this.current;
         const memberDecorators: number[] = this.decorators();
         if (this.check("}") || this.check("eof")) { this.report("El decorador necesita un miembro de clase"); break; }
-        let access: string = "";
+        let access: string = ""; let isAbstract: boolean = false; let isOverride: boolean = false; if (this.abstractMember()) { this.take(); isAbstract = true; }
         if (this.check("public") || this.check("private") || this.check("protected")) access = this.take().lexeme;
+        if (this.abstractMember()) { this.take(); isAbstract = true; }
         let isReadonly: boolean = this.accept("readonly"); const isStatic: boolean = this.accept("static");
         // override solo dice que se sabe que se está cambiando algo heredado: hace falta heredar.
         if (this.check("identifier") && this.peek(0).lexeme == "override" && ["identifier","readonly","async"].includes(this.peek(1).kind)) {
-          const word: rc<ParserToken> = this.take(); if (this.get(result, AttributeKind.Extends) == "") this.reportAt(word, "'override' necesita una clase con extends");
+          const word: rc<ParserToken> = this.take(); if (this.get(result, AttributeKind.Extends) == "") this.reportAt(word, "'override' necesita una clase con extends"); isOverride = true;
         }
+        if (this.abstractMember()) { this.take(); isAbstract = true; }
         if (!isReadonly) isReadonly = this.accept("readonly");
         // `async metodo()`: `async` solo es modificador si le sigue el nombre del método.
         let isAsync: boolean = false;
-        if (this.check("async") && this.peek(1).kind == "identifier") { this.take(); isAsync = true; }
+        if (this.check("async") && (this.peek(1).kind == "identifier" || this.peek(1).kind == "*")) { this.take(); isAsync = true; }
+        const generator: boolean = this.accept("*"); // *walk() { … }: el método es un generador
         // #200: un operador se declara como método con el nombre entre comillas ("+"(o: T): T).
         const quoted: boolean = this.check("string");
         const member: rc<ParserToken> = quoted ? this.take() : this.fieldName();
@@ -1243,30 +1311,37 @@ export class Parser {
         if (access != "") this.attr(item, AttributeKind.Access, access);
         if (isStatic) this.attr(item, AttributeKind.IsStatic, "true");
         if (isReadonly) this.attr(item, AttributeKind.Readonly, "true");
+        if (isAbstract) this.attr(item, AttributeKind.Abstract, "true"); if (isOverride) this.attr(item, AttributeKind.Override, "true");
         if (this.check("(") || this.check("<")) {
-          this.setKind(item, NodeKind.ClassMethod); if (isAsync) this.attr(item, AttributeKind.Async, "true"); this.typeParameters(item, false); this.parametersInto(item, false, member.lexeme == "constructor" && !isStatic);
-          const isConstructor: boolean = member.lexeme == "constructor";
+          this.setKind(item, NodeKind.ClassMethod); if (isAsync) this.attr(item, AttributeKind.Async, "true"); if (generator) this.attr(item, AttributeKind.Generator, "true"); this.typeParameters(item, false); this.parametersInto(item, false, member.lexeme == "constructor" && !isStatic);
+          const isConstructor: boolean = member.lexeme == "constructor"; if (generator && (isConstructor || quoted)) this.reportAt(member, "'" + member.lexeme + "' no puede ser un generador");
           let annotation: string = ""; if (this.accept(":")) annotation = this.typeName();
           const at: rc<ParserToken> = this.peek(0);
+          if (isAbstract) {
+            // abstract area(): number; lo escribe cada clase hija.
+            if (annotation == "") { this.reportAt(at, "E1002: El método abstracto '" + member.lexeme + "' necesita un tipo de retorno: añade ': Tipo' después de los parámetros (por ejemplo ': void' o ': number')"); annotation = "<error>"; }
+            if (this.check("{")) this.reportAt(at, "E4507: Un método abstract no lleva cuerpo: lo escribe cada clase hija"); this.attr(item, AttributeKind.ReturnType, annotation); if (this.check("{")) { this.block(this.expect("{")); this.setEnd(item, this.previous()); } else this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Methods, item); continue;
+          }
           const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.ReturnType, annotation);
           const outerReturns: number = this.valueReturns; this.valueReturns = 0;
-          const open: rc<ParserToken> = this.expect("{"); this.argumentOwners.push(item); const body: number = this.withPatterns(item, this.block(open)); this.argumentOwners.pop();
+          const outerGenerator: boolean = this.generatorBody; this.generatorBody = generator; const outerAsync: boolean = this.asyncBody; this.asyncBody = isAsync && !generator;
+          const open: rc<ParserToken> = this.expect("{"); this.argumentOwners.push(item); const body: number = this.withPatterns(item, this.block(open)); this.argumentOwners.pop(); this.generatorBody = outerGenerator; this.asyncBody = outerAsync;
           let inferred: string = annotation;
           if (isConstructor) { if (inferred == "") inferred = "void"; }
-          else inferred = this.inferredReturn(annotation, at, "El método '" + member.lexeme + "'", isAsync, memberDecorators.length == 0);
+          else inferred = this.inferredReturn(annotation, at, "El método '" + member.lexeme + "'", isAsync, !generator && memberDecorators.length == 0, true);
           this.nodes[item].attributes[slot] = new AstAttribute(AttributeKind.ReturnType, inferred);
           this.valueReturns = outerReturns;
           this.edge(item, EdgeRole.Body, body); this.setEnd(item, this.node(body).end);
           this.edge(result, EdgeRole.Methods, item);
         } else {
-          if (isAsync) this.report("'async' solo puede ir delante de un método");
+          if (isAsync) this.report("'async' solo puede ir delante de un método"); if (generator) this.report("'*' solo puede ir delante de un método");
           // campo?: T es campo: T | undefined, que empieza en undefined.
           const optional: boolean = this.accept("?"); if (optional) this.attr(item, AttributeKind.Optional, "true"); const slot: number = this.nodes[item].attributes.length; this.attr(item, AttributeKind.Type, "");
           let written: string = ""; if (optional || this.check(":") || !this.check("=")) { this.expect(":"); written = this.typeName(); if (optional) written = written + " | undefined"; }
           if (this.accept("=")) {
             const value: number = this.expression(); this.edge(item, EdgeRole.DefaultValue, value);
-            // name = "MiError": el tipo de un literal se ve en el propio literal.
-            if (written == "") { written = this.literalFieldType(value); if (written == "") this.reportAt(member, "El campo '" + member.lexeme + "' necesita tipo: solo se deduce de un texto, un número o un booleano"); }
+            // name = "MiError", items = new Set<string>(): el tipo se ve en el propio valor.
+            if (written == "") { written = this.valueFieldType(value); if (written == "") this.reportAt(member, "El campo '" + member.lexeme + "' necesita tipo: su valor no dice de qué es\nayuda: escribe " + member.lexeme + ": Tipo = …" + this.emptyValueHint(value)); }
           } else if (optional) { const none: number = this.add(NodeKind.IdentifierExpression, member, member); this.attr(none, AttributeKind.Name, "undefined"); this.edge(item, EdgeRole.DefaultValue, none); }
           this.nodes[item].attributes[slot] = new AstAttribute(AttributeKind.Type, written);
           this.setEnd(item, this.terminator()); this.edge(result, EdgeRole.Fields, item);
@@ -1401,6 +1476,29 @@ export class Parser {
     const n: rc<AstNode> = this.node(id); if (nodeKindName(n.kind).startsWith("Template")) return "string";
     if (n.kind == NodeKind.UnaryExpression && this.get(id, AttributeKind.Operator) == "-") return "number";
     const kept: string = n.kind == NodeKind.LiteralExpression ? this.get(id, AttributeKind.LiteralType) : ""; return ["string","number","boolean"].includes(kept) ? kept : "";
+  }
+  // El tipo de un campo sin anotar, por su valor: escrito si se ve (new Map<K, V>(), una flecha con
+  // sus tipos); si no, el del valor ($valueof$), que lo saca el checker. "" si el valor está vacío.
+  valueFieldType(id: number): string {
+    const literal: string = this.literalFieldType(id); if (literal != "") return literal; const n: rc<AstNode> = this.node(id);
+    if (n.kind == NodeKind.ErrorNode) return "<error>";
+    if (n.kind == NodeKind.IdentifierExpression && (this.get(id, AttributeKind.Name) == "undefined" || this.get(id, AttributeKind.Name) == "null")) return "";
+    if (n.kind == NodeKind.ArrayLiteralExpression) { if (n.edges.length == 0) return ""; for (const edge of n.edges) if (this.node(edge.node).kind != NodeKind.SpreadElement && this.valueFieldType(edge.node) == "") return ""; }
+    if (n.kind == NodeKind.NewExpression) {
+      const name: string = this.get(id, AttributeKind.ClassName); if (name.endsWith(">")) return name;
+      if (["Map","WeakMap","WeakSet","Array","Promise"].includes(name) || (name == "Set" && (n.edges.length == 0 || this.valueFieldType(n.edges[0].node) == ""))) return "";
+    }
+    if (n.kind == NodeKind.ArrowFunctionExpression) {
+      let inputs: string[] = []; let typed: boolean = this.get(id, AttributeKind.ReturnType) != "";
+      for (const edge of n.edges) if (edge.role == EdgeRole.Params) { const input: string = this.get(edge.node, AttributeKind.Type); if (input == "" || bindingChildOf(this.node(edge.node), EdgeRole.DefaultValue) >= 0) typed = false; inputs.push(input); }
+      if (typed) return "(" + inputs.join(",") + ")=>" + this.get(id, AttributeKind.ReturnType);
+    }
+    return "$valueof$" + numberToString(id);
+  }
+  emptyValueHint(id: number): string {
+    const n: rc<AstNode> = this.node(id);
+    if (n.kind == NodeKind.ArrayLiteralExpression) return ", por ejemplo number[]"; if (n.kind != NodeKind.NewExpression) return "";
+    const name: string = this.get(id, AttributeKind.ClassName); return " o new " + name + "<" + (name.endsWith("Map") ? "string, number" : "string") + ">()";
   }
   interfaceDeclaration(keyword: rc<ParserToken>): number {
     const decorators: number[] = this.decorators();
@@ -1774,15 +1872,35 @@ export class Parser {
       this.edge(result, EdgeRole.Params, param); this.pendingNames = [name.lexeme]; this.pendingTypes = [""];
     } else this.parametersInto(result, true, false);
     if (this.accept(":")) this.attr(result, AttributeKind.ReturnType, this.typeName());
-    this.expect("=>"); this.skipNewlines(); let body: number = -1; const outerReturns: number = this.valueReturns;
+    this.expect("=>"); this.skipNewlines(); let body: number = -1; const outerReturns: number = this.valueReturns; const outerAsync: boolean = this.asyncBody; this.asyncBody = isAsync;
     if (this.accept("{")) body = this.block(this.previous()); else { body = this.expression(); this.pendingNames = []; this.pendingTypes = []; }
-    this.valueReturns = outerReturns;
-    body = this.withPatterns(result, body);
+    this.valueReturns = outerReturns; const plain: number = body; if (this.node(body).kind != NodeKind.BlockStatement) this.spareAwait(result, body); this.asyncBody = outerAsync;
+    body = this.withPatterns(result, body); if (body != plain) this.dropSpare(result);
     this.edge(result, EdgeRole.Body, body); this.setEnd(result, this.node(body).end); return result;
+  }
+  // return p() en una función async espera la promesa, como en JavaScript. Si el valor es una promesa
+  // solo lo sabe el checker: aquí se le deja un nodo con el que hacer el await (awaitReturned).
+  spareAwait(owner: number, value: number): void {
+    if (!this.asyncBody || ![NodeKind.CallExpression, NodeKind.MemberCallExpression, NodeKind.NewExpression, NodeKind.IdentifierExpression, NodeKind.MemberExpression, NodeKind.IndexExpression, NodeKind.TernaryExpression].includes(this.node(value).kind) || this.absent(value)) return;
+    const spare: number = this.add(NodeKind.BlockStatement, this.node(value).start, this.node(value).end); this.attr(spare, AttributeKind.Form, "spareAwait"); this.edge(owner, EdgeRole.Operand, spare);
+  }
+  dropSpare(owner: number): void { let kept: AstEdge[] = []; for (const edge of this.node(owner).edges) if (edge.role != EdgeRole.Operand) kept.push(edge); this.nodes[owner].edges = kept; }
+  // Copia de lo que hay a la izquierda de x ??= y para leerlo; -1 si leerlo dos veces haría algo más.
+  copyTarget(id: number): number {
+    const item: rc<AstNode> = this.node(id); if (![NodeKind.IdentifierExpression, NodeKind.MemberExpression, NodeKind.IndexExpression, NodeKind.LiteralExpression, NodeKind.BinaryExpression, NodeKind.UnaryExpression, NodeKind.TemplateLiteralExpression, NodeKind.TemplatePart].includes(item.kind)) return -1;
+    const made: number = this.add(item.kind, item.start, item.end); for (const attribute of item.attributes) this.attr(made, attribute.name, attribute.value);
+    for (const edge of item.edges) { const part: number = this.copyTarget(edge.node); if (part < 0) return -1; this.edge(made, edge.role, part); }
+    return made;
+  }
+  // x ??= y; como sentencia es solo la asignación.
+  statementValue(value: number): number {
+    if (this.node(value).kind != NodeKind.UnaryExpression || this.get(value, AttributeKind.Form) != "assigned") return value;
+    for (const edge of this.node(value).edges) if (edge.role == EdgeRole.Operand) return edge.node;
+    return value;
   }
   assignment(): number {
     const left: number = this.binary(1); let op: rc<ParserToken> = this.peek(0);
-    const operators: string[] = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>="];
+    const operators: string[] = ["=", "+=", "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", "??=", "||=", "&&="];
     if (this.binaryKind() == ">>>=") { const first: rc<ParserToken> = this.take(); const second: rc<ParserToken> = this.peek(0); op = new ParserToken(">>>=", ">>>=", first.offset, first.line, first.column, second.endOffset, second.endLine, second.endColumn); }
     else if (!operators.includes(op.kind)) return left;
     this.take(); this.skipNewlines();
@@ -1792,6 +1910,15 @@ export class Parser {
     const kind: NodeKind = this.node(left).kind;
     if (kind == NodeKind.UnaryExpression && this.get(left, AttributeKind.Operator) == "value!") this.report("E1007: No se asigna a un valor con '!': quita el '!'");
     else if (kind != NodeKind.IdentifierExpression && kind != NodeKind.MemberExpression && kind != NodeKind.IndexExpression) this.report("E1007: El lado izquierdo de una asignación debe ser una variable, un campo o un índice");
+    // x ??= y es x = x ?? y (y lo mismo ||= y &&=).
+    if (op.kind == "??=" || op.kind == "||=" || op.kind == "&&=") {
+      const read: number = this.copyTarget(left); if (read < 0) { this.report("A la izquierda de '" + op.kind + "' no puede haber una llamada ni ++: guarda antes esa parte en una constante"); return left; }
+      const either: number = this.add(NodeKind.BinaryExpression, this.node(left).start, this.node(right).end); this.attr(either, AttributeKind.Operator, op.kind.slice(0, 2)); this.attr(either, AttributeKind.Form, "assigned"); this.edge(either, EdgeRole.Left, read); this.edge(either, EdgeRole.Right, right);
+      const stored: number = this.add(NodeKind.AssignmentExpression, this.node(left).start, this.node(right).end); this.edge(stored, EdgeRole.Target, left); this.edge(stored, EdgeRole.Value, either);
+      // Como expresión vale lo guardado, sin undefined: (r[k] ??= []).push(x).
+      if (op.kind == "&&=") return stored;
+      const kept: number = this.add(NodeKind.UnaryExpression, this.node(left).start, this.node(right).end); this.attr(kept, AttributeKind.Operator, "value!"); this.attr(kept, AttributeKind.Form, "assigned"); this.edge(kept, EdgeRole.Operand, stored); return kept;
+    }
     const result: number = this.add(op.kind == "=" ? NodeKind.AssignmentExpression : NodeKind.CompoundAssignmentExpression, this.node(left).start, this.node(right).end);
     if (op.kind != "=") this.attr(result, AttributeKind.Operator, op.lexeme);
     this.edge(result, EdgeRole.Target, left); this.edge(result, EdgeRole.Value, right); return result;
@@ -1832,10 +1959,13 @@ export class Parser {
       else right = this.binary(kind == "**" ? this.precedence(kind) : this.precedence(kind) + 1);
       if (kind == "**" && this.node(left).kind == NodeKind.UnaryExpression && this.node(left).end.offset == before.offset) this.reportAt(op,"E1004: Como en TypeScript, el operando izquierdo de '**' no puede ser una expresión unaria: usa paréntesis, (-a) ** b");
       this.leave(); const parent: number = this.add(NodeKind.BinaryExpression, this.node(left).start, this.node(right).end);
-      this.attr(parent, AttributeKind.Operator, kind); this.edge(parent, EdgeRole.Left, left); this.edge(parent, EdgeRole.Right, right); left = parent; this.continues(operators);
+      this.attr(parent, AttributeKind.Operator, kind); if ((kind == "==" || kind == "!=") && op.endOffset - op.offset == 2 && (this.absent(left) || this.absent(right) || (this.node(left).kind != NodeKind.LiteralExpression && this.node(right).kind != NodeKind.LiteralExpression))) this.attr(parent, AttributeKind.Form, "loose");
+      this.edge(parent, EdgeRole.Left, left); this.edge(parent, EdgeRole.Right, right); left = parent; this.continues(operators);
     }
     return left;
   }
+  // undefined o null: x == null también vale para undefined, x === null no. Igual a == b con los dos vacíos.
+  absent(id: number): boolean { return this.node(id).kind == NodeKind.IdentifierExpression && (this.get(id, AttributeKind.Name) == "undefined" || this.get(id, AttributeKind.Name) == "null"); }
   unary(): number {
     const op: rc<ParserToken> = this.peek(0);
     // #240: yield valor dentro de un function* (UnaryExpression con operador yield).
@@ -1991,6 +2121,11 @@ export class Parser {
         // f?.(x): llama solo si f está.
         this.take(); this.take(); const parent: number = this.add(NodeKind.CallExpression, this.node(result).start, this.node(result).end); this.edge(parent, EdgeRole.Expression, result); this.attr(parent, AttributeKind.Optional, "true");
         this.argumentsInto(parent, EdgeRole.Args, ")"); this.setEnd(parent, this.previous()); result = parent;
+      } else if (this.check("?.") && this.peek(1).kind == "[") {
+        // m?.[i]: el elemento si m está (y si m llega a i). Form lo distingue de un m?.at(i) escrito.
+        this.take(); this.take(); const cursor: number = this.expression(); const close: rc<ParserToken> = this.expect("]");
+        const parent: number = this.add(NodeKind.MemberCallExpression, this.node(result).start, close); this.edge(parent, EdgeRole.Object, result); this.attr(parent, AttributeKind.Optional, "true"); this.attr(parent, AttributeKind.Method, "at"); this.attr(parent, AttributeKind.Form, "index");
+        this.edge(parent, EdgeRole.Args, cursor); result = parent;
       } else if (this.check(".") || this.check("?.")) {
         const optional: boolean = this.take().kind == "?.";
         let member: rc<ParserToken> = this.peek(0);
@@ -2152,7 +2287,14 @@ export class Parser {
         const item: number = this.add(NodeKind.InterfaceField, property.start, property.start); this.attr(item, AttributeKind.Name, property.get(AttributeKind.Key));
         this.attr(item, AttributeKind.Type, "$valueof$" + numberToString(value)); this.attr(item, AttributeKind.Optional, "false"); this.edge(shape, EdgeRole.Fields, item);
       }
-      this.objectTypes.push(shape); this.attr(result, AttributeKind.DeclaredType, shapeName);
+      // Deduciendo retornos, un { a, b } de algo genérico puede salir de la función: su interfaz
+      // lleva los mismos parámetros de tipo, como la de un tipo { a: A; b: B } escrito.
+      let used: string[] = [];
+      if (deduceReturnTypes || inferReturnTypes) for (let at: number = this.genericNames.length - 1; at >= 0; at = at - 1) if (!used.includes(this.genericNames[at])) {
+        used.push(this.genericNames[at]); const parameter: number = this.add(NodeKind.TypeParameter, token, token); this.attr(parameter, AttributeKind.Name, this.genericNames[at]);
+        if (this.genericConstraints[at] != "") this.attr(parameter, AttributeKind.Constraint, this.genericConstraints[at]); this.edge(shape, EdgeRole.TypeParameters, parameter);
+      }
+      this.objectTypes.push(shape); this.attr(result, AttributeKind.DeclaredType, used.length == 0 ? shapeName : shapeName + "<" + used.join(",") + ">");
       return result;
     }
     if (token.kind == "new") {
