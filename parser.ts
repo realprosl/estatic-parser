@@ -645,7 +645,7 @@ export class Parser {
       const specifier: number = this.add(importing ? NodeKind.ImportSpecifier : NodeKind.ExportSpecifier, start, alias);
       if (importing) {
         this.attr(specifier, AttributeKind.Imported, name.lexeme); this.attr(specifier, AttributeKind.Local, alias.lexeme); this.attr(specifier, AttributeKind.Form, "named");
-        if (alias.kind != "identifier") this.reportAt(alias, "El nombre local del import necesita un identificador; usa 'as nombre'");
+        if (alias.kind != "identifier" && !["satisfies","union","of","as","using"].includes(alias.kind)) this.reportAt(alias, "El nombre local del import necesita un identificador; usa 'as nombre'");
       } else { this.attr(specifier, AttributeKind.Name, name.lexeme); if (renamed) this.attr(specifier, AttributeKind.Alias, alias.lexeme); }
       if (itemTypeOnly) this.attr(specifier, AttributeKind.TypeOnly, "true");
       this.edge(owner, EdgeRole.Specifiers, specifier); this.skipNewlines();
@@ -1057,7 +1057,7 @@ export class Parser {
       this.attr(result, AttributeKind.Mutable, keyword.kind == "let" ? "true" : "false");
       this.bindingPattern(result, this.check("["));
       if (this.accept(":")) this.attr(result, AttributeKind.DeclaredType, this.typeName());
-      this.expect("=");
+      this.expect("="); if (this.check("newline") && !["}","eof",";"].includes(this.moduleNextKind())) this.skipNewlines();
       if (this.check(";") || this.check("newline") || this.check("}") || this.check("eof")) {
         this.report("El destructuring necesita un inicializador");
         const missing: number = this.add(NodeKind.ErrorNode, this.peek(0), this.peek(0)); this.edge(result, EdgeRole.Initializer, missing);
@@ -1784,7 +1784,12 @@ export class Parser {
     if (!iteration) {
       if (awaited) this.report("for await requiere of");
       if (!this.check(";")) this.edge(result, EdgeRole.Condition, this.expression());
-      this.expect(";"); if (!this.check(")")) this.edge(result, EdgeRole.Increment, this.expression());
+      this.expect(";"); if (!this.check(")")) {
+        const step: number = this.expression();
+        // i++, j--: los dos, en orden, como los elementos de una lista que nadie usa.
+        if (this.check(",")) { const steps: number = this.add(NodeKind.ArrayLiteralExpression, this.node(step).start, this.node(step).end); this.edge(steps, EdgeRole.Elements, step); while (this.accept(",")) this.edge(steps, EdgeRole.Elements, this.expression()); this.setEnd(steps, this.previous()); this.edge(result, EdgeRole.Increment, steps); }
+        else this.edge(result, EdgeRole.Increment, step);
+      }
     }
     this.expect(")"); const bodyAt: number = this.current; let body: number = this.statement(false);
     if (early.length > 0) for (let at: number = bodyAt; at < this.current; at = at + 1) if (["=>","function"].includes(this.tokens[at].kind)) { this.reportAt(this.tokens[at], "Una función dentro de un for que declara varias variables no está soportada: declara las demás antes del bucle"); break; }
@@ -1815,6 +1820,7 @@ export class Parser {
   // Nombre de un campo: como en TypeScript, vale cualquier palabra clave si le sigue ':', '?' o
   // los parámetros ({ type: "add" }, estatic_ts#532).
   fieldName(): rc<ParserToken> {
+    if (this.check("string") && [":","?"].includes(this.peek(1).kind)) return this.take(); // "con-guion"?: T
     if (this.keywordWord(this.peek(0)) && ([":","?","(","<"].includes(this.peek(1).kind) || (this.softName(0) && [",","}"].includes(this.peek(1).kind)))) return this.take();
     return this.expect("identifier");
   }
@@ -2034,7 +2040,13 @@ export class Parser {
     cursor = cursor + 1;
     if (this.peek(cursor).kind == "=>") return true;
     if (this.peek(cursor).kind != ":") return false;
-    while (this.peek(cursor).kind != "eof" && this.peek(cursor).kind != ";" && this.peek(cursor).kind != "{" && this.peek(cursor).kind != "newline") {
+    while (this.peek(cursor).kind != "eof" && this.peek(cursor).kind != ";" && this.peek(cursor).kind != "newline") {
+      // (x): { a: T } => … y (x): x is { a: T } => …: el tipo objeto se salta entero.
+      if (this.peek(cursor).kind == "{") {
+        const before: rc<ParserToken> = this.peek(cursor - 1); if (![":","|","&","<",",","("].includes(before.kind) && before.lexeme != "is") return false; let open: number = 0;
+        while (this.peek(cursor).kind != "eof") { if (this.peek(cursor).kind == "{") open = open + 1; else if (this.peek(cursor).kind == "}") { open = open - 1; if (open == 0) break; } cursor = cursor + 1; }
+        cursor = cursor + 1; continue;
+      }
       if (this.peek(cursor).kind == "=>") return true;
       // #369: `Promise<void>=>` llega como `>=` `>` contiguos.
       if ((this.peek(cursor).kind == ">=" || this.peek(cursor).kind == ">>=") && this.peek(cursor+1).kind == ">" && this.peek(cursor+1).offset == this.peek(cursor).endOffset) return true;
@@ -2229,17 +2241,17 @@ export class Parser {
     }
     let operand: number = this.postfix();
     if ((this.check("++") || this.check("--")) && this.peek(0).line == this.node(operand).end.endLine) operand = this.update(operand,this.take(),false);
-    if (this.check("as") || this.check("satisfies")) {
+    while (this.check("as") || this.check("satisfies")) {
       const op: rc<ParserToken> = this.take();
       // Con algo que no es un literal dentro, `as const` no cambia el valor y su tipo es el de siempre.
-      if (op.kind == "as" && this.check("const") && (deduceReturnTypes || inferReturnTypes) && !this.constant(operand)) { this.take(); return operand; }
+      if (op.kind == "as" && this.check("const") && (deduceReturnTypes || inferReturnTypes) && !this.constant(operand)) { this.take(); continue; }
       // #234: `x as const` es `x as <su tipo exacto>`: literales, tuplas y campos readonly.
       const annotation: string = op.kind == "as" && this.accept("const") ? this.constType(operand) : this.typeName();
       const next: rc<ParserToken> = this.peek(0);
       const end: rc<ParserToken> = new ParserToken("", "", next.offset, next.line, next.column, next.offset, next.line, next.column);
       const result: number = this.add(op.kind == "as" ? NodeKind.AsExpression : NodeKind.SatisfiesExpression, this.node(operand).start, end);
       this.attr(result, op.kind == "as" ? AttributeKind.TargetType : AttributeKind.DeclaredType, annotation);
-      this.edge(result, op.kind == "as" ? EdgeRole.Expression : EdgeRole.Operand, operand); return result;
+      this.edge(result, op.kind == "as" ? EdgeRole.Expression : EdgeRole.Operand, operand); operand = result;
     }
     return operand;
   }
