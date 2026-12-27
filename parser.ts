@@ -350,6 +350,7 @@ export class Parser {
     }
     if (this.usesGlobal("RegExp")) this.implicitImport(program, "RegExp", "estatic:regexp"); if (this.usesGlobal("Number")) this.implicitImport(program, "Number", "estatic:number");
     for (const name of ["parseInt", "parseFloat", "isNaN", "isFinite", "NaN", "Infinity"]) if (this.usesGlobal(name)) this.implicitImport(program, name, "estatic:number", name);
+    if (this.usesMath()) this.implicitImport(program, "Math", "estatic:math");
     if (this.filledArrays()) this.implicitImport(program, "__filled", "estatic:number", "__filled");
     this.conversionCallbacks();
     this.setEnd(program, this.peek(0));
@@ -398,6 +399,14 @@ export class Parser {
       let kept: AstAttribute[] = []; for (const own of this.nodes[at].attributes) kept.push(own.name == AttributeKind.Method ? new AstAttribute(AttributeKind.Method, "map") : own); this.nodes[at].attributes = kept; found = true;
     }
     return found;
+  }
+  // Math.trunc y las demás que no son del núcleo están en estatic:math.
+  usesMath(): boolean {
+    let found: boolean = false;
+    for (const item of this.nodes) if ((item.kind == NodeKind.MemberCallExpression || item.kind == NodeKind.MemberExpression) && !["floor","ceil","round","abs","sqrt","pow","min","max","random","PI","E"].includes(item.kind == NodeKind.MemberExpression ? item.get(AttributeKind.Member) : item.get(AttributeKind.Method))) {
+      const object: number = bindingChildOf(item, EdgeRole.Object); if (object >= 0 && this.node(object).kind == NodeKind.IdentifierExpression && this.get(object, AttributeKind.Name) == "Math") found = true;
+    }
+    return found && !this.declares("Math");
   }
   implicitImport(program: number, name: string, source: string, imported: string = "default"): void {
     const start: rc<ParserToken> = this.node(program).start; const load: number = this.add(NodeKind.ImportDeclaration, start, start); this.attr(load, AttributeKind.Source, source); this.attr(load, AttributeKind.Form, "implicit");
@@ -956,7 +965,7 @@ export class Parser {
         this.extraOwners.push(owner); this.extraNodes.push(rest); this.extraBefore.push(false); continue;
       }
       const object: number = this.add(NodeKind.IdentifierExpression, token, token); this.attr(object, AttributeKind.Name, sourceName);
-      const call: number = this.add(NodeKind.MemberCallExpression, token, token); this.edge(call, EdgeRole.Object, object); this.attr(call, AttributeKind.Optional, "false"); this.attr(call, AttributeKind.Method, "slice");
+      const call: number = this.add(NodeKind.MemberCallExpression, token, token); this.edge(call, EdgeRole.Object, object); this.attr(call, AttributeKind.Optional, "false"); this.attr(call, AttributeKind.Method, "slice"); this.attr(call, AttributeKind.Form, "rest");
       const index: number = this.add(NodeKind.LiteralExpression, token, token); this.attr(index, AttributeKind.LiteralType, "number"); this.attr(index, AttributeKind.Raw, numberToString(this.restIndexes[at]));
       this.edge(call, EdgeRole.Args, index); this.edge(rest, EdgeRole.Initializer, call);
       this.extraOwners.push(owner); this.extraNodes.push(rest); this.extraBefore.push(false);
@@ -1154,12 +1163,13 @@ export class Parser {
         parameterName = "__arg" + numberToString(pattern);
       } else parameterName = this.nameToken().lexeme;
       const optional: boolean = this.accept("?");
-      let annotation: string = "";
+      let annotation: string = ""; const typed: boolean = this.check(":");
       // (x) => …: el tipo sale de donde se usa la función; (x = 3), de su valor por defecto.
       const inferred: boolean = !this.check(":") && (arrow || (pattern < 0 && this.check("=")));
       if (inferred) annotation = "";
       else if (pattern >= 0 && !this.check(":")) annotation = this.patternType(pattern);
       else { this.expect(":"); annotation = this.typeName(); }
+      if (arrow && optional && typed) annotation = (annotation.includes("=>") ? "(" + annotation + ")" : annotation) + " | undefined";
       const param: number = this.add(NodeKind.Parameter, start, this.previous());
       this.attr(param, AttributeKind.Name, parameterName); this.attr(param, AttributeKind.Type, annotation);
       this.pendingNames.push(parameterName); this.pendingTypes.push(optional || variadic ? "" : annotation);
@@ -1170,6 +1180,7 @@ export class Parser {
       if (access != "") this.attr(param, AttributeKind.Access, access);
       if (isReadonly) this.attr(param, AttributeKind.Readonly, "true");
       if (property && properties) this.attr(param, AttributeKind.ParameterProperty, "true");
+      if (arrow && variadic) this.attr(param, AttributeKind.Variadic, "true");
       if (!arrow) { this.attr(param, AttributeKind.Variadic, variadic ? "true" : "false"); this.attr(param, AttributeKind.Optional, optional ? "true" : "false"); }
       if (this.accept("=")) {
         if (this.check(",") || this.check(")") || this.check("eof")) {
@@ -2197,6 +2208,12 @@ export class Parser {
     if (n.kind == NodeKind.ArrayLiteralExpression) {
       let parts: string[] = []; for (const edge of n.edges) if (edge.role == EdgeRole.Elements) parts.push(this.constType(edge.node));
       if (parts.length == 0) { this.reportAt(n.start, "'as const' sobre un array vacío no tiene tipo"); return "<error>"; }
+      // En código de Node, ["a", "b"] as const es un readonly ("a" | "b")[]: se recorre y se indexa con una variable.
+      if (deduceReturnTypes || inferReturnTypes) {
+        const mark: string = parts[0].slice(0, parts[0].indexOf("=") + 1); let same: boolean = mark == "$lit:string=" || mark == "$lit:number="; let kinds: string[] = [];
+        for (const part of parts) { if (!part.startsWith(mark)) same = false; if (!kinds.includes(part)) kinds.push(part); }
+        if (same) return "readonly<" + (kinds.length == 1 ? kinds[0] : "(" + kinds.join(" | ") + ")") + "[]>";
+      }
       return "[" + parts.join(",") + "]";
     }
     if (n.kind == NodeKind.ObjectLiteralExpression) {
