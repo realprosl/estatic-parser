@@ -506,9 +506,12 @@ export class Parser {
       this.attr(result, AttributeKind.Type, this.typeName()); this.aliasParams = outerParams; this.setEnd(result, this.terminator());
     } else if (this.accept("if")) {
       const keyword: rc<ParserToken> = this.previous();
+      const isComptime: boolean = this.check("identifier") && this.peek(0).lexeme == "comptime";
+      if (isComptime) this.take();
       this.expect("("); const condition: number = this.expression(); this.expect(")");
       const thenBranch: number = this.statement(false); this.skipNewlines();
       result = this.add(NodeKind.IfStatement, keyword, this.node(thenBranch).end);
+      if (isComptime) this.attr(result, AttributeKind.Form, "comptime");
       this.edge(result, EdgeRole.Condition, condition); this.edge(result, EdgeRole.ThenBranch, thenBranch);
       if (this.accept("else")) { const branch: number = this.statement(false); this.edge(result, EdgeRole.ElseBranch, branch); this.setEnd(result, this.node(branch).end); }
     } else if (this.accept("while")) {
