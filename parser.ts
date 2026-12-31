@@ -116,6 +116,8 @@ export class Parser {
   extraOwners: number[]; extraNodes: number[]; extraBefore: boolean[];
   // Resto de array pendiente de la fuente: patrón, nombre del resto y posición.
   restOwners: number[]; restNames: rc<ParserToken>[]; restIndexes: number[];
+  // Destinos de asignación de un patrón en for ([k, v] of …) sin const/let.
+  assignTargets: number[]; assignNames: string[];
   // Variables visibles con su tipo anotado ("" si no lo tiene), para el resto de
   // objeto sin anotar (const { a, ...resto } = p con p: P). pendingNames/Types son
   // los parámetros que entran en el próximo bloque (el cuerpo de la función).
@@ -139,7 +141,7 @@ export class Parser {
   constructor(tokens: rc<ParserToken>[]) {
     this.classNames = []; this.statementAt = -1; this.hoists = [];
     this.tokens = tokens; this.current = 0; this.nodes = []; this.diagnostics = [];
-    this.asyncBody = false; this.nesting = 0; this.exhausted = false; this.constMemory = false; this.objectTypes = []; this.dynamicSources = []; this.importedSources = []; this.readonlyFields = []; this.genericNames = []; this.genericConstraints = []; this.argumentOwners = []; this.objectTypeNames = []; this.patternOwners = []; this.patternDeclarations = []; this.extraOwners = []; this.extraNodes = []; this.extraBefore = []; this.restOwners = []; this.restNames = []; this.restIndexes = []; this.typeOperand = false; this.aliasParams = []; this.inferCollecting = false; this.inferNames = []; this.inferVisible = []; this.mappedKey = ""; this.generatorBody = false; this.valueReturns = 0; this.scopeNames = []; this.scopeTypes = []; this.pendingNames = []; this.pendingTypes = []; this.jsonAt = 0; this.jsonClasses = []; this.jsonParsers = [];
+    this.asyncBody = false; this.nesting = 0; this.exhausted = false; this.constMemory = false; this.objectTypes = []; this.dynamicSources = []; this.importedSources = []; this.readonlyFields = []; this.genericNames = []; this.genericConstraints = []; this.argumentOwners = []; this.objectTypeNames = []; this.patternOwners = []; this.patternDeclarations = []; this.extraOwners = []; this.extraNodes = []; this.extraBefore = []; this.restOwners = []; this.restNames = []; this.restIndexes = []; this.assignTargets = []; this.assignNames = []; this.typeOperand = false; this.aliasParams = []; this.inferCollecting = false; this.inferNames = []; this.inferVisible = []; this.mappedKey = ""; this.generatorBody = false; this.valueReturns = 0; this.scopeNames = []; this.scopeTypes = []; this.pendingNames = []; this.pendingTypes = []; this.jsonAt = 0; this.jsonClasses = []; this.jsonParsers = [];
     if (tokens.length == 0) {
       this.tokens.push(new ParserToken("eof", "", 0, 1, 1, 0, 1, 1));
       this.report("La entrada de tokens necesita un eof final");
@@ -1056,6 +1058,131 @@ export class Parser {
     }
     this.expect(close);
   }
+  // Comprueba que un destino de asignación (for x of …, [a, obj.b] of …) sea asignable.
+  validAssignTarget(target: number): boolean {
+    const kind: NodeKind = this.node(target).kind;
+    if (kind == NodeKind.ErrorNode) return false;
+    if (kind == NodeKind.UnaryExpression && this.get(target, AttributeKind.Operator) == "value!") {
+      this.reportAt(this.node(target).start, "E1007: No se asigna a un valor con '!': quita el '!'");
+      return false;
+    }
+    if (kind != NodeKind.IdentifierExpression && kind != NodeKind.MemberExpression && kind != NodeKind.IndexExpression) {
+      this.reportAt(this.node(target).start, "E1007: El lado izquierdo de una asignación debe ser una variable, un campo o un índice");
+      return false;
+    }
+    return true;
+  }
+  // Un patrón anidado dentro de una asignación con patrón: const <patrón> = <local>.
+  nestedAssignPattern(owner: number, local: string, start: rc<ParserToken>): void {
+    const nested: number = this.add(NodeKind.VariableDeclaration, start, start);
+    this.attr(nested, AttributeKind.Mutable, "false");
+    this.assignPattern(nested, this.check("["));
+    this.setEnd(nested, this.previous());
+    const source: number = this.add(NodeKind.IdentifierExpression, start, start);
+    this.attr(source, AttributeKind.Name, local);
+    this.edge(nested, EdgeRole.Initializer, source);
+    this.finishPattern(nested);
+    this.extraOwners.push(owner); this.extraNodes.push(nested); this.extraBefore.push(false);
+  }
+  // Patrón de asignación ([k, v], { a, b: obj.x = 1 }) para for (…) of/in sin const/let:
+  // declara bindings sintéticos (__asgN) y guarda los destinos para asignar después.
+  assignPattern(owner: number, array: boolean): void {
+    if (!this.enter()) { this.take(); return; }
+    this.take(); const close: string = array ? "]" : "}";
+    this.attr(owner, AttributeKind.Pattern, array ? "array" : "object"); this.attr(owner, AttributeKind.Name, "");
+    while (!this.check("eof")) {
+      this.skipNewlines(); if (this.check(close)) break;
+      // [, b]: un hueco ocupa una posición con un nombre sintético.
+      if (array && this.check(",")) {
+        const hole: rc<ParserToken> = this.peek(0); const skipped: number = this.add(NodeKind.ArrayBinding, hole, hole);
+        this.attr(skipped, AttributeKind.Name, "__hole" + numberToString(skipped)); this.edge(owner, EdgeRole.ArrayBindings, skipped);
+        this.take(); continue;
+      }
+      // [a, ...resto] o { a, ...resto }: el resto se guarda en __asgN y luego se asigna al destino.
+      if (this.accept("...")) {
+        const dots: rc<ParserToken> = this.previous();
+        const target: number = this.postfix();
+        if (this.validAssignTarget(target)) {
+          const restName: string = "__asg" + numberToString(target);
+          const restToken: rc<ParserToken> = new ParserToken("identifier", restName, dots.offset, dots.line, dots.column, dots.endOffset, dots.endLine, dots.endColumn);
+          if (!array) { this.restOwners.push(owner); this.restNames.push(restToken); this.restIndexes.push(-1); }
+          else { let count: number = 0; for (const edge of this.node(owner).edges) if (edge.role == EdgeRole.ArrayBindings) count = count + 1; this.restOwners.push(owner); this.restNames.push(restToken); this.restIndexes.push(count); }
+          this.assignTargets.push(target); this.assignNames.push(restName);
+        }
+        this.skipNewlines(); if (!this.check(close)) this.report("El resto tiene que ser el último elemento del patrón");
+        break;
+      }
+      // [[a, b], c] o [{ x }]: un elemento que es a su vez un patrón de asignación.
+      if (array && (this.check("[") || this.check("{"))) {
+        const start: rc<ParserToken> = this.peek(0); const binding: number = this.add(NodeKind.ArrayBinding, start, start);
+        const local: string = "__nest" + numberToString(binding); this.attr(binding, AttributeKind.Name, local);
+        this.nestedAssignPattern(owner, local, start);
+        this.skipNewlines(); if (this.accept("=")) { this.skipNewlines(); this.edge(binding, EdgeRole.DefaultValue, this.expression()); }
+        this.setEnd(binding, this.previous()); this.edge(owner, EdgeRole.ArrayBindings, binding);
+        this.skipNewlines(); if (this.accept(",")) continue;
+        if (!this.check(close)) { this.report("Se esperaba ',' o '" + close + "' en el patrón"); this.recoverBinding(close); if (this.accept(",")) continue; }
+        break;
+      }
+      if (array) {
+        const start: rc<ParserToken> = this.peek(0);
+        const target: number = this.postfix();
+        const binding: number = this.add(NodeKind.ArrayBinding, start, this.node(target).end);
+        const localName: string = "__asg" + numberToString(binding);
+        this.attr(binding, AttributeKind.Name, localName);
+        if (this.validAssignTarget(target)) { this.assignTargets.push(target); this.assignNames.push(localName); }
+        let end: rc<ParserToken> = this.node(target).end;
+        this.skipNewlines();
+        if (this.accept("=")) { this.skipNewlines(); this.edge(binding, EdgeRole.DefaultValue, this.expression()); end = this.previous(); }
+        this.setEnd(binding, end); this.edge(owner, EdgeRole.ArrayBindings, binding);
+        this.skipNewlines(); if (this.accept(",")) continue;
+        if (!this.check(close)) { this.report("Se esperaba ',' o '" + close + "' en el patrón"); this.recoverBinding(close); if (this.accept(",")) continue; }
+        break;
+      }
+      // Patrón de objeto: { a }, { a = 1 }, { a: x }, { a: obj.x = 1 }, { "k": x }, { a: [b, c] }, { a: { b } }
+      const quoted: boolean = this.check("string") && this.peek(1).kind == ":";
+      if (!quoted && !this.softName(0) && !(this.keywordWord(this.peek(0)) && this.peek(1).kind == ":")) {
+        this.report("Se esperaba un identificador en el patrón");
+        this.recoverBinding(close); if (this.accept(",")) continue; break;
+      }
+      const key: rc<ParserToken> = this.take();
+      const binding: number = this.add(NodeKind.ObjectBinding, key, key);
+      this.attr(binding, AttributeKind.Property, key.lexeme);
+      let end: rc<ParserToken> = key;
+      this.skipNewlines();
+      if (this.accept(":")) {
+        this.skipNewlines();
+        if (this.check("{") || this.check("[")) {
+          const nestedLocal: string = "__nest" + numberToString(binding);
+          this.attr(binding, AttributeKind.Name, nestedLocal);
+          this.nestedAssignPattern(owner, nestedLocal, this.peek(0));
+          end = this.previous();
+        } else {
+          const target: number = this.postfix();
+          const localName: string = "__asg" + numberToString(binding);
+          this.attr(binding, AttributeKind.Name, localName);
+          if (this.validAssignTarget(target)) { this.assignTargets.push(target); this.assignNames.push(localName); }
+          end = this.node(target).end;
+        }
+      } else {
+        const target: number = this.add(NodeKind.IdentifierExpression, key, key);
+        this.attr(target, AttributeKind.Name, key.lexeme);
+        const localName: string = "__asg" + numberToString(binding);
+        this.attr(binding, AttributeKind.Name, localName);
+        this.assignTargets.push(target); this.assignNames.push(localName);
+      }
+      this.skipNewlines();
+      if (this.accept("=")) { this.skipNewlines(); this.edge(binding, EdgeRole.DefaultValue, this.expression()); end = this.previous(); }
+      this.setEnd(binding, end); this.edge(owner, EdgeRole.ObjectBindings, binding);
+      this.skipNewlines(); if (this.accept(",")) continue;
+      if (!this.check(close)) {
+        this.report("Se esperaba ',' o '" + close + "' en el patrón"); this.recoverBinding(close);
+        if (this.accept(",")) continue;
+      }
+      break;
+    }
+    this.expect(close);
+    this.leave();
+  }
   variable(terminated: boolean): number {
     if (!this.check("using") && (this.peek(1).kind == "[" || this.peek(1).kind == "{")) {
       const keyword: rc<ParserToken> = this.take(); const result: number = this.add(NodeKind.VariableDeclaration, keyword, keyword);
@@ -1731,23 +1858,31 @@ export class Parser {
   }
   hiddenName(name: string, at: rc<ParserToken>): number { const made: number = this.add(NodeKind.IdentifierExpression, at, at); this.attr(made, AttributeKind.Name, name); return made; }
   truthLiteral(value: string, at: rc<ParserToken>): number { const made: number = this.add(NodeKind.LiteralExpression, at, at); this.attr(made, AttributeKind.LiteralType, "boolean"); this.attr(made, AttributeKind.Value, value); this.attr(made, AttributeKind.Raw, value); return made; }
+  // ¿Lo que hay dentro de for ( … ) es un for…of o for…in (sin ';' a nivel 0)?
+  forIterationAhead(): boolean {
+    let cursor: number = 0; let depth: number = 0; let hasOfIn: boolean = false;
+    while (this.peek(cursor).kind != "eof") {
+      const kind: string = this.peek(cursor).kind;
+      if (kind == "(" || kind == "[" || kind == "{") depth = depth + 1;
+      else if (kind == ")" || kind == "]" || kind == "}") {
+        if (depth == 0) break;
+        depth = depth - 1;
+      } else if (depth == 0) {
+        if (kind == ";") return false;
+        if (cursor > 0 && (kind == "of" || kind == "in")) hasOfIn = true;
+      }
+      cursor = cursor + 1;
+    }
+    return hasOfIn;
+  }
   forStatement(keyword: rc<ParserToken>): number {
     const awaited: boolean = this.accept("await"); this.expect("(");
     const result: number = this.add(NodeKind.ForStatement, keyword, keyword);
     let iteration: boolean = false; let pattern: number = -1; let patternName: string = ""; let early: number[] = [];
+    let loopTargets: number[] = []; let loopNames: string[] = [];
     if (this.check("let") || this.check("const")) {
       const saved: number = this.current;
-      let cursor: number = 0; let depth: number = 0;
-      while (this.peek(cursor).kind != "eof" && !iteration) {
-        const kind: string = this.peek(cursor).kind;
-        if (kind == "(") depth = depth + 1;
-        else if (kind == ")") { if (depth == 0) break; depth = depth - 1; }
-        else if (depth == 0) {
-          if (kind == ";") break;
-          if (kind == "of" || kind == "in") iteration = true;
-        }
-        cursor = cursor + 1;
-      }
+      iteration = this.forIterationAhead();
       if (iteration) {
         const bindingKeyword: rc<ParserToken> = this.take();
         let binding: number = -1;
@@ -1783,8 +1918,44 @@ export class Parser {
         } else this.edge(result, EdgeRole.Initializer, first);
       }
     } else if (!this.accept(";")) {
-      const value: number = this.expression(); const init: number = this.add(NodeKind.ExpressionStatement, this.node(value).start, this.terminator());
-      this.edge(init, EdgeRole.Expression, value); this.edge(result, EdgeRole.Initializer, init);
+      if (this.forIterationAhead()) {
+        // for (x of xs), for ([k, v] of map), for ({ a, b } of items), for (k in obj):
+        // se reescribe como for (const __forN of/in xs) { <asignación(es)>; cuerpo }.
+        iteration = true;
+        const targetStart: rc<ParserToken> = this.peek(0);
+        patternName = "__for" + numberToString(result);
+        const binding: number = this.add(NodeKind.VariableDeclaration, targetStart, targetStart);
+        this.attr(binding, AttributeKind.Name, patternName); this.attr(binding, AttributeKind.Mutable, "false");
+        if (this.check("[") || this.check("{")) {
+          const mark: number = this.assignTargets.length;
+          pattern = this.add(NodeKind.VariableDeclaration, targetStart, targetStart);
+          this.attr(pattern, AttributeKind.Mutable, "false");
+          this.assignPattern(pattern, this.check("["));
+          this.setEnd(pattern, this.previous());
+          for (let k: number = mark; k < this.assignTargets.length; k = k + 1) {
+            loopTargets.push(this.assignTargets[k]); loopNames.push(this.assignNames[k]);
+          }
+          while (this.assignTargets.length > mark) { this.assignTargets.pop(); this.assignNames.pop(); }
+        } else {
+          const target: number = this.postfix();
+          if (this.validAssignTarget(target)) { loopTargets.push(target); loopNames.push(patternName); }
+        }
+        let isOf: boolean = true;
+        if (this.check("of") || this.check("in")) {
+          const iterationToken: rc<ParserToken> = this.take();
+          isOf = iterationToken.kind == "of";
+        } else {
+          this.report("Se esperaba 'of' o 'in' en el bucle for");
+        }
+        this.setKind(result, isOf ? NodeKind.ForOfStatement : NodeKind.ForInStatement);
+        if (isOf) this.attr(result, AttributeKind.Await, awaited ? "true" : "false");
+        else if (awaited) this.report("for await requiere of");
+        this.edge(result, EdgeRole.Binding, binding);
+        const iterable: number = this.expression(); this.edge(result, isOf ? EdgeRole.Iterable : EdgeRole.Target, iterable);
+      } else {
+        const value: number = this.expression(); const init: number = this.add(NodeKind.ExpressionStatement, this.node(value).start, this.terminator());
+        this.edge(init, EdgeRole.Expression, value); this.edge(result, EdgeRole.Initializer, init);
+      }
     }
     if (!iteration) {
       if (awaited) this.report("for await requiere of");
@@ -1798,13 +1969,26 @@ export class Parser {
     }
     this.expect(")"); const bodyAt: number = this.current; let body: number = this.statement(false);
     if (early.length > 0) for (let at: number = bodyAt; at < this.current; at = at + 1) if (["=>","function"].includes(this.tokens[at].kind)) { this.reportAt(this.tokens[at], "Una función dentro de un for que declara varias variables no está soportada: declara las demás antes del bucle"); break; }
-    if (pattern >= 0) {
-      // Bloque con el destructuring del patrón y después el cuerpo original.
-      const source: number = this.add(NodeKind.IdentifierExpression, this.previous(), this.previous());
-      this.attr(source, AttributeKind.Name, patternName); this.edge(pattern, EdgeRole.Initializer, source);
-      const block: number = this.add(NodeKind.BlockStatement, this.previous(), this.previous());
-      this.finishPattern(pattern); this.pushStatement(block, EdgeRole.Statements, pattern); this.edge(block, EdgeRole.Statements, body);
-      this.nodes[block].end = this.node(body).end; body = block;
+    if (pattern >= 0 || loopTargets.length > 0) {
+      // Bloque con el destructuring del patrón / asignaciones del destino y después el cuerpo original.
+      const blockStart: rc<ParserToken> = pattern >= 0 ? this.node(pattern).start : this.node(loopTargets[0]).start;
+      const block: number = this.add(NodeKind.BlockStatement, blockStart, this.node(body).end);
+      if (pattern >= 0) {
+        const source: number = this.add(NodeKind.IdentifierExpression, blockStart, blockStart);
+        this.attr(source, AttributeKind.Name, patternName); this.edge(pattern, EdgeRole.Initializer, source);
+        this.finishPattern(pattern); this.pushStatement(block, EdgeRole.Statements, pattern);
+      }
+      for (let k: number = 0; k < loopTargets.length; k = k + 1) {
+        const targetNode: number = loopTargets[k];
+        const store: number = this.add(NodeKind.AssignmentExpression, this.node(targetNode).start, this.node(targetNode).end);
+        this.edge(store, EdgeRole.Target, targetNode);
+        this.edge(store, EdgeRole.Value, this.hiddenName(loopNames[k], this.node(targetNode).start));
+        const line: number = this.add(NodeKind.ExpressionStatement, this.node(targetNode).start, this.node(targetNode).end);
+        this.edge(line, EdgeRole.Expression, store);
+        this.edge(block, EdgeRole.Statements, line);
+      }
+      this.edge(block, EdgeRole.Statements, body);
+      body = block;
     }
     this.edge(result, EdgeRole.Body, body);
     this.setEnd(result, this.node(body).end); if (early.length == 0) return result;
