@@ -507,15 +507,7 @@ export class Parser {
       const outerParams: string[] = this.aliasParams; this.aliasParams = params;
       this.attr(result, AttributeKind.Type, this.typeName()); this.aliasParams = outerParams; this.setEnd(result, this.terminator());
     } else if (this.accept("if")) {
-      const keyword: rc<ParserToken> = this.previous();
-      const isComptime: boolean = this.check("identifier") && this.peek(0).lexeme == "comptime";
-      if (isComptime) this.take();
-      this.expect("("); const condition: number = this.expression(); this.expect(")");
-      const thenBranch: number = this.statement(false); this.skipNewlines();
-      result = this.add(NodeKind.IfStatement, keyword, this.node(thenBranch).end);
-      if (isComptime) this.attr(result, AttributeKind.Form, "comptime");
-      this.edge(result, EdgeRole.Condition, condition); this.edge(result, EdgeRole.ThenBranch, thenBranch);
-      if (this.accept("else")) { const branch: number = this.statement(false); this.edge(result, EdgeRole.ElseBranch, branch); this.setEnd(result, this.node(branch).end); }
+      result = this.ifChain(this.previous());
     } else if (this.accept("while")) {
       const keyword: rc<ParserToken> = this.previous(); this.expect("("); const condition: number = this.expression(); this.expect(")");
       const body: number = this.statement(false); result = this.add(NodeKind.WhileStatement, keyword, this.node(body).end);
@@ -2155,6 +2147,45 @@ export class Parser {
     }
     return this.typeSuffix(result);
   }
+  ifChain(firstKeyword: rc<ParserToken>): number {
+    let chain: number[] = [];
+    let keyword: rc<ParserToken> = firstKeyword;
+    while (true) {
+      const isComptime: boolean = this.check("identifier") && this.peek(0).lexeme == "comptime";
+      if (isComptime) this.take();
+      this.expect("("); const condition: number = this.expression(); this.expect(")");
+      const thenBranch: number = this.statement(false); this.skipNewlines();
+      const nodeId: number = this.add(NodeKind.IfStatement, keyword, this.node(thenBranch).end);
+      if (isComptime) this.attr(nodeId, AttributeKind.Form, "comptime");
+      this.edge(nodeId, EdgeRole.Condition, condition); this.edge(nodeId, EdgeRole.ThenBranch, thenBranch);
+      if (chain.length > 0) this.edge(chain[chain.length - 1], EdgeRole.ElseBranch, nodeId);
+      chain.push(nodeId);
+      if (!this.accept("else")) break;
+      this.skipNewlines();
+      if (this.accept("if")) { keyword = this.previous(); continue; }
+      const branch: number = this.statement(false);
+      this.edge(nodeId, EdgeRole.ElseBranch, branch);
+      this.setEnd(nodeId, this.node(branch).end);
+      break;
+    }
+    for (let i: number = chain.length - 2; i >= 0; i = i - 1) this.setEnd(chain[i], this.node(chain[i + 1]).end);
+    return chain[0];
+  }
+  splitMemoryAssign(): string {
+    const token: rc<ParserToken> = this.peek(0);
+    if ((token.kind == "*=" || token.kind == "^=" || token.kind == "&=") && token.endOffset > token.offset) {
+      const modifier: string = token.kind.slice(0, 1);
+      this.tokens[this.current] = new ParserToken("=", "=", token.offset + 1, token.line, token.column + 1, token.endOffset, token.endLine, token.endColumn);
+      const next: rc<ParserToken> = this.peek(1);
+      if (next.kind == ">" && next.offset == token.endOffset) {
+        this.tokens[this.current] = new ParserToken("=>", "=>", token.offset + 1, token.line, token.column + 1, next.endOffset, next.endLine, next.endColumn);
+        for (let at: number = this.current + 1; at + 1 < this.tokens.length; at = at + 1) this.tokens[at] = this.tokens[at + 1];
+        this.tokens.pop();
+      }
+      return modifier;
+    }
+    return "";
+  }
   typeSuffix(input: string): string {
     let result: string = input;
     while (this.accept("[")) {
@@ -2174,8 +2205,14 @@ export class Parser {
     // `*` seguido de un operando sigue siendo una multiplicacion (`x as n * 2`).
     //   T^ -> rc<T>   const T^ -> constRc<T>   (#243)
     // `A & {` con espacios es una intersección; `T& {`, el tipo de retorno de una función.
-    while (!(this.check("&") && this.peek(1).kind == "{" && this.peek(0).offset != this.previous().endOffset) && (this.check("&") || this.check("*") || this.check("^") || this.check("~")) && (this.memoryModifierEnd(this.peek(1).kind) || ((this.check("^") || this.check("~")) && this.peek(1).kind == "["))) {
-      const modifier: string = this.take().kind; const pointer: boolean = modifier == "*";
+    while (true) {
+      let modifier: string = "";
+      if (this.check("*=") || this.check("^=") || this.check("&=")) {
+        modifier = this.splitMemoryAssign();
+      } else if (!(this.check("&") && this.peek(1).kind == "{" && this.peek(0).offset != this.previous().endOffset) && (this.check("&") || this.check("*") || this.check("^") || this.check("~")) && (this.memoryModifierEnd(this.peek(1).kind) || ((this.check("^") || this.check("~")) && this.peek(1).kind == "[") || (this.check("*") && this.peek(1).kind == "[" && this.peek(2).kind == "]"))) {
+        modifier = this.take().kind;
+      } else break;
+      const pointer: boolean = modifier == "*";
       // Un rc sí puede ir en un array: T^[] es rc<T>[].
       //   T~ -> weak<T>   (#244)
       if (modifier == "~") { if (this.constMemory) { this.constMemory = false; this.report("weak<T> no tiene variante const"); } result = "weak<" + result + ">"; if (this.check("[")) return this.typeSuffix(result); continue; }
@@ -2189,10 +2226,33 @@ export class Parser {
       else result = (pointer ? "ptr<" : "ref<") + result + ">";
       // #246: T*? / const T*? es Optional<ptr<T>> (un puntero que puede estar vacío).
       if (pointer && this.check("?") && this.memoryModifierEnd(this.peek(1).kind)) { this.take(); result = "Optional<" + result + ">"; }
+      if (pointer && this.check("[")) return this.typeSuffix(result);
     }
     if (this.typeOperand) return result;
-    while (this.unionBar()) result = result + " | " + this.typeName();
-    while (this.accept("&")) result = result + " & " + this.typeName();
+    const savedOperand: boolean = this.typeOperand;
+    while (this.unionBar() || this.check("&")) {
+      const isUnion: boolean = !this.check("&");
+      if (!isUnion) this.take();
+      this.skipNewlines();
+      const savedConst: boolean = this.constMemory;
+      this.constMemory = false;
+      this.typeOperand = true;
+      let rhs: string = this.typeInner();
+      this.constMemory = savedConst;
+      if (isUnion) {
+        while (this.accept("&")) {
+          this.skipNewlines();
+          const savedInnerConst: boolean = this.constMemory;
+          this.constMemory = false;
+          rhs = rhs + " & " + this.typeInner();
+          this.constMemory = savedInnerConst;
+        }
+        result = result + " | " + rhs;
+      } else {
+        result = result + " & " + rhs;
+      }
+    }
+    this.typeOperand = savedOperand;
     return result;
   }
   // Tokens que pueden seguir a un `&`/`*` usado como modificador de memoria.
