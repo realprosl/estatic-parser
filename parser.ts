@@ -1677,9 +1677,9 @@ export class Parser {
       if (found) { used.push(generic); constraints.push(this.genericConstraints[at]); }
     }
     used.reverse(); constraints.reverse(); if (used.length > 0) key = key + "<" + used.join(",") + ">";
-    let hash: number = 0;
-    for (let at: number = 0; at < key.length; at = at + 1) hash = (hash * 31 + key.charCodeAt(at)) % 4294967296;
-    const name: string = "__Obj" + label + "_" + numberToString(hash);
+    let h1: number = 0; let h2: number = 2166136261;
+    for (let at: number = 0; at < key.length; at = at + 1) { const ch: number = key.charCodeAt(at); h1 = (h1 * 31 + ch) % 4294967296; h2 = ((h2 ^ ch) * 16777619) % 4294967296; }
+    const name: string = "__Obj" + label + "_" + numberToString(h1) + "_" + numberToString(h2);
     if (!this.objectTypeNames.includes(name)) {
       const declaration: number = this.add(NodeKind.InterfaceDeclaration, open, close); this.attr(declaration, AttributeKind.Name, name);
       for (let at: number = 0; at < used.length; at = at + 1) {
@@ -1699,9 +1699,9 @@ export class Parser {
   // rellena a partir de X (Underlying = "Tipo#X#claves").
   derivedType(kind: string, source: string, keys: string[], token: rc<ParserToken>): string {
     let label: string = ""; for (let at: number = 0; at < source.length; at = at + 1) { const code: number = source.charCodeAt(at); if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95) label = label + source.charAt(at); }
-    const key: string = kind + "#" + source + "#" + keys.join(","); let hash: number = 0;
-    for (let at: number = 0; at < key.length; at = at + 1) hash = (hash * 31 + key.charCodeAt(at)) % 4294967296;
-    const name: string = "__" + kind + "_" + label + "_" + numberToString(hash);
+    const key: string = kind + "#" + source + "#" + keys.join(","); let h1: number = 0; let h2: number = 2166136261;
+    for (let at: number = 0; at < key.length; at = at + 1) { const ch: number = key.charCodeAt(at); h1 = (h1 * 31 + ch) % 4294967296; h2 = ((h2 ^ ch) * 16777619) % 4294967296; }
+    const name: string = "__" + kind + "_" + label + "_" + numberToString(h1) + "_" + numberToString(h2);
     if (!this.objectTypeNames.includes(name)) {
       const declaration: number = this.add(NodeKind.InterfaceDeclaration, token, token); this.attr(declaration, AttributeKind.Name, name); this.attr(declaration, AttributeKind.Underlying, key);
       this.objectTypes.push(declaration); this.objectTypeNames.push(name);
