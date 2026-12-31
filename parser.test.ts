@@ -1388,3 +1388,40 @@ test("sintaxis de TypeScript (estatic_ts#532)", () => {
   assert.match(nativeTokens(lex("z! = 3;")).diagnostics[0].message, /No se asigna a un valor con '!'/);
   assert.match(nativeTokens(lex("const m = import(ruta);")).diagnostics[0].message, /import\(\) necesita la ruta escrita/);
 });
+test("for…of / for…in / for await sin const/let (destructuring y destinos asignables como en TS)", () => {
+  const clean = (source: string) => { const result = nativeTokens(lex(source)); assert.deepEqual(result.diagnostics, [], source); return result; };
+  for (const source of [
+    "let x = 0; for (x of xs) print(x);",
+    "for (obj.x of xs) print(obj.x);",
+    "for (arr[0] of xs) print(arr[0]);",
+    "let k = ''; let v = 0; for ([k, v] of mapa) { print(k); print(v); }",
+    "let v = 0; for ([, v] of mapa) print(v);",
+    "let a = 0; let b = 0; for ([a, b = 10] of pares) print(a + b);",
+    "let head = 0; let rest: number[] = []; for ([head, ...rest] of listas) print(head);",
+    "let a = 0; let b = 0; let c = 0; for ([[a, b], c] of anidado) print(a + b + c);",
+    "for ([obj.k, arr[0]] of pares) print(obj.k);",
+    "let a = 0; let x = 0; let c = 0; for ({ a, b: x, c = 1 } of items) print(a + x + c);",
+    "let a = 0; let rest = {}; for ({ a, ...rest } of items) print(a);",
+    "let b = 0; let d = 0; let e = 0; for ({ a: { b }, c: [d, e] } of items) print(b + d + e);",
+    "let k = ''; for (k in obj) print(k);",
+    "for (obj.k in target) print(obj.k);",
+    "let of = 0; for (of of xs) print(of);",
+    "async function f(): Promise<void> { let x = 0; for await (x of stream) print(x); let k = ''; let v = 0; for await ([k, v] of pairs) print(k); }",
+    "for (const { a, b }: { a: number; b: string } of items) print(a);",
+    "for (let ok = 'a' in obj; ok; ok = false) print(ok);",
+    "for ([] of xs) print(1); for ({} of xs) print(2);",
+  ]) {
+    const parsed = clean(source);
+    assert.ok(parsed.nodes.some(node => node.kind === "ForOfStatement" || node.kind === "ForInStatement" || node.kind === "ForStatement"), source);
+  }
+  // Comprueba que for ([k, v] of mapa) genera ForOfStatement + asignaciones a k y v.
+  const destruct = clean("let k = ''; let v = 0; for ([k, v] of mapa) print(k);");
+  assert.ok(destruct.nodes.some(n => n.kind === "ForOfStatement"));
+  assert.equal(destruct.nodes.filter(n => n.kind === "AssignmentExpression").length, 2);
+  // Comprueba diagnósticos para destinos inválidos y for await ... in.
+  assert.match(nativeTokens(lex("for (1 of xs) {}")).diagnostics[0].message, /E1007/);
+  assert.match(nativeTokens(lex("for ([1, b] of xs) {}")).diagnostics[0].message, /E1007/);
+  assert.match(nativeTokens(lex("for (x! of xs) {}")).diagnostics[0].message, /No se asigna a un valor con '!'/);
+  assert.match(nativeTokens(lex("for await (k in obj) {}")).diagnostics[0].message, /for await requiere of/);
+});
+
